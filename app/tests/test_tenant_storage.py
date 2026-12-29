@@ -23,6 +23,8 @@ def test_storage_slots_same_uid_restart_and_capacity(tmp_path):
     b = storage.for_uid('canonical-b')
     assert a != b
     (a[1] / 'download' / 'file.txt').write_text('a')
+    with pytest.raises(ValueError, match='already in use'):
+        QuotaSlots(root, capacity=2, verify=fixture_verify)
     storage.close()
     restarted = QuotaSlots(root, capacity=2, verify=fixture_verify)
     assert restarted.for_uid('canonical-a') == a

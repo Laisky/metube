@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tenant_storage import QuotaSlots, QUOTA_BYTES, RETENTION_SECONDS, expired
+from tenant_audit import UsageAudit
 from ytdl import DownloadQueue
 from subscriptions import SubscriptionManager
 
@@ -42,12 +43,17 @@ class Tenant:
     config: object
     queue: DownloadQueue
     subscriptions: SubscriptionManager
+    audit: UsageAudit
 
     @property
     def cookies_path(self):
         return str(Path(self.config.STATE_DIR) / 'cookies.txt')
 
     async def sweep(self):
+        try:
+            await self.audit.reconcile(entry.info for queue in (self.queue.queue, self.queue.pending, self.queue.done) for _, entry in queue.items())
+        except (ValueError, OSError):
+            log.warning("Tenant usage projection unavailable, continuing retention cleanup")
         old = [key for key, entry in self.queue.done.items() if expired(entry.info)]
         if old:
             await self.queue.clear(old, delete_files=True)
@@ -107,9 +113,11 @@ class TenantRuntime:
             cookie_path = state / 'cookies.txt'
             if cookie_path.is_file():
                 cfg.set_runtime_override('cookiefile', str(cookie_path))
-            queue = DownloadQueue(cfg, self.notifier_factory(owner), tenant_global_semaphore=self.download_gate, tenant_job_limit=64)
+            audit = UsageAudit(state)
+            queue = DownloadQueue(cfg, self.notifier_factory(owner), tenant_global_semaphore=self.download_gate, tenant_job_limit=64, tenant_usage_audit=audit)
             subscriptions = SubscriptionManager(cfg, queue, self.sub_notifier_factory(owner), metadata_gate=self.metadata_gate, max_subscriptions=8)
-            tenant = Tenant(owner, cfg, queue, subscriptions)
+            tenant = Tenant(owner, cfg, queue, subscriptions, audit)
+            await audit.reconcile(info for q in (queue.queue, queue.pending, queue.done) for _, info in q.saved_items())
             self.tenants[owner] = tenant
             await queue.initialize()
             subscriptions.start_background_loop()
@@ -125,7 +133,7 @@ class TenantRuntime:
         for tenant in tuple(self.tenants.values()):
             try:
                 await tenant.sweep()
-            except OSError:
+            except (OSError, ValueError):
                 log.warning('Tenant cleanup temporarily unavailable')
 
     async def _periodic_sweep(self):

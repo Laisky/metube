@@ -103,5 +103,13 @@ async def main():
     else:raise AssertionError('authority revoked key accepted')
     assert (await sessions.authenticate(s2)).uid==p2.uid
     print('actual provider: explicit revoke and authoritative key revocation deny old session, other owner/session unaffected PASS')
+    await provider.request('/fixture/expire/'+info['second_key_id'], {})
+    try:
+        await sessions.authenticate(s2)
+    except web.HTTPUnauthorized:
+        pass
+    else:
+        raise AssertionError('expired authority key accepted')
+    print('actual provider: authoritative key expiry denies existing application session PASS')
 
 asyncio.run(main())

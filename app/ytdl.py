@@ -1673,7 +1673,7 @@ class PersistentQueue:
                 log.exception("PersistentQueue:%s could not save its state", self.identifier)
 
 class DownloadQueue:
-    def __init__(self, config, notifier, *, tenant_global_semaphore=None, tenant_job_limit=None):
+    def __init__(self, config, notifier, *, tenant_global_semaphore=None, tenant_job_limit=None, tenant_usage_audit=None):
         self.config = config
         self.notifier = notifier
         max_state = 4 * 1024 * 1024 if tenant_job_limit is not None else None
@@ -1684,6 +1684,7 @@ class DownloadQueue:
         self.semaphore = asyncio.Semaphore(self.config.MAX_CONCURRENT_DOWNLOADS)
         self._tenant_global_semaphore = tenant_global_semaphore
         self._tenant_limit = tenant_job_limit
+        self._tenant_usage_audit = tenant_usage_audit
         self._tenant_admission = asyncio.Lock()
         # Each active download parks two threads for its whole duration
         # (proc.join + status_queue.get), so they get a pool of their own and
@@ -1978,6 +1979,11 @@ class DownloadQueue:
             else:
                 previous = self.done.get(download.info.url) if self._tenant_limit is not None and self.done.exists(download.info.url) else None
                 await self.done.put(download)
+                if self._tenant_usage_audit is not None:
+                    try:
+                        await self._tenant_usage_audit.complete(download.info)
+                    except (OSError, ValueError):
+                        log.warning("Tenant zero-cost usage projection temporarily unavailable")
                 if previous and getattr(previous.info, "job_id", None) != getattr(download.info, "job_id", None):
                     self._remove_tenant_job(previous.info)
                 bg_tasks.create_task(self.notifier.completed(download.info), name="notify_completed")
@@ -2151,7 +2157,26 @@ class DownloadQueue:
             getattr(dl, 'live_status', None) == 'is_upcoming'
             or getattr(dl, 'status', None) == 'scheduled'
         )
-        if auto_start is True:
+        if self._tenant_usage_audit is not None:
+            target = self.queue if auto_start else self.pending
+            try:
+                await self._tenant_usage_audit.prepare(dl)
+                if auto_start:
+                    dl.status = 'scheduled' if is_upcoming else 'queued'
+                await target.put(download)
+                await self._tenant_usage_audit.accept(dl)
+            except (OSError, ValueError):
+                if target.exists(dl.url):
+                    await target.delete(dl.url)
+                await self._tenant_usage_audit.abort(dl)
+                self._remove_tenant_job(dl)
+                return {'status': 'error', 'msg': 'Tenant usage or storage unavailable'}
+            if auto_start:
+                if is_upcoming:
+                    self._register_scheduled(download)
+                else:
+                    bg_tasks.create_task(self.__start_download(download), name="start_download")
+        elif auto_start is True:
             if is_upcoming:
                 await self._schedule_upcoming_download(download)
             else:

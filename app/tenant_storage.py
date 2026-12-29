@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import fcntl
 import json
 import os
 import re
@@ -52,6 +51,9 @@ class QuotaSlots:
     def __init__(self, root, *, capacity=8, verify=_verify_slot):
         if not 1 <= capacity <= 64:
             raise ValueError("tenant capacity must be between 1 and 64")
+        if os.name != "posix":
+            raise ValueError("Tenant storage requires Linux filesystem quotas")
+        import fcntl
         self.root = Path(root).resolve(strict=True)
         if verify is _verify_slot:
             if not self.root.is_mount():
