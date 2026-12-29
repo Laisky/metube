@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from urllib.parse import urlencode, urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from Cryptodome.PublicKey import ECC
+from Cryptodome.Signature import eddsa
 
 from tenant_auth import Principal
 
@@ -49,6 +51,27 @@ def _claims(token):
     return data
 
 
+def _public_pin(pem):
+    if not pem:
+        return None
+    key = ECC.import_key(pem)
+    if key.curve != 'Ed25519' or key.has_private():
+        raise ValueError('SSO pin must be an Ed25519 public key')
+    return key
+
+
+def _verify_signature(token, pin):
+    if pin is None:
+        return  # Synthetic unit transport only; production startup requires pins.
+    header, payload, signature = token.split('.')
+    def decode(value):
+        return base64.b64decode(value + '=' * (-len(value) % 4), altchars=b'-_', validate=True)
+    metadata = json.loads(decode(header))
+    if not isinstance(metadata, dict) or metadata.get('alg') != 'EdDSA' or metadata.get('crit'):
+        raise ValueError('invalid SSO algorithm')
+    eddsa.new(pin, 'rfc8032').verify((header + '.' + payload).encode('ascii'), decode(signature))
+
+
 @dataclass
 class Credential:
     access: str = field(repr=False)
@@ -62,7 +85,7 @@ class Credential:
 
 class LaiskySSO:
     def __init__(self, *, origin='https://sso.laisky.com', callback='https://yt.laisky.com/auth/sso/callback',
-                 client_id='metube', scoped_keys=False, clock=time.time, maximum=256):
+                 client_id='metube', scoped_keys=False, clock=time.time, maximum=256, ordinary_public_key=None, scoped_public_key=None):
         parsed = urlsplit(origin)
         if parsed.scheme != 'https' or parsed.netloc != 'sso.laisky.com' or parsed.path or parsed.query or parsed.fragment:
             raise ValueError('SSO origin must be canonical')
@@ -71,6 +94,10 @@ class LaiskySSO:
             raise ValueError('SSO callback must be a registered HTTPS URL')
         self.origin, self.callback, self.client_id = origin, callback, client_id
         self.scoped_keys, self.clock, self.maximum = scoped_keys, clock, maximum
+        self.ordinary_pin = _public_pin(ordinary_public_key)
+        self.scoped_pin = _public_pin(scoped_public_key)
+        if self.ordinary_pin and self.scoped_pin and self.ordinary_pin.export_key(format='raw') == self.scoped_pin.export_key(format='raw'):
+            raise ValueError('ordinary and scoped SSO issuer pins must differ')
         self._flows = {}
         self._credentials: dict[str, Credential] = {}
         self._gate = asyncio.Semaphore(8)
@@ -147,11 +174,13 @@ class LaiskySSO:
         if not isinstance(exp, (float, int)) or exp <= now:
             raise ValueError('invalid SSO expiry')
         if claims.get('iss') == 'laisky-sso':
+            _verify_signature(token, self.ordinary_pin)
             return Credential(token, None, min(exp, now + 86400), 0, uid, None)
         if (not self.scoped_keys or claims.get('iss') != 'laisky-sso-api-key'
                 or claims.get('aud') != [self.client_id] or claims.get('scope') != 'metube:access'
                 or not isinstance(claims.get('token_id'), str) or exp > now + 310):
             raise ValueError('invalid scoped SSO token')
+        _verify_signature(token, self.scoped_pin)
         refresh = result.get('refresh_token')
         ttl = result.get('refresh_expires_in')
         if not isinstance(refresh, str) or not 0 < len(refresh) <= 4096 or not isinstance(ttl, (int, float)) or not 0 < ttl <= 86400:

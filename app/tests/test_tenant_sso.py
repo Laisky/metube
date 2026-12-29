@@ -75,3 +75,27 @@ async def test_scoped_key_refresh_keeps_identity_and_revoke_denies():
     disabled = LaiskySSO(clock=lambda: now[0])
     with pytest.raises(ValueError):
         disabled._parse_credential(response(690))
+
+
+def test_distinct_pinned_ed25519_issuers_are_not_interchangeable():
+    from Cryptodome.PublicKey import ECC
+    from Cryptodome.Signature import eddsa
+    ordinary = ECC.generate(curve='Ed25519')
+    scoped = ECC.generate(curve='Ed25519')
+    ordinary_pem = ordinary.public_key().export_key(format='PEM')
+    scoped_pem = scoped.public_key().export_key(format='PEM')
+    with pytest.raises(ValueError, match='must differ'):
+        LaiskySSO(ordinary_public_key=ordinary_pem, scoped_public_key=ordinary_pem)
+    sso = LaiskySSO(scoped_keys=True, clock=lambda: 100, ordinary_public_key=ordinary_pem, scoped_public_key=scoped_pem)
+    def sign(key, **claims):
+        encode = lambda value: base64.urlsafe_b64encode(value).decode().rstrip('=')
+        raw = encode(b'{"alg":"EdDSA"}') + '.' + encode(json.dumps(claims).encode())
+        return raw + '.' + encode(eddsa.new(key, 'rfc8032').sign(raw.encode()))
+    generic = {'iss':'laisky-sso','uid':UID,'sub':UID,'exp':200}
+    restricted = {'iss':'laisky-sso-api-key','uid':UID,'sub':UID,'exp':200,'aud':['metube'],'scope':'metube:access','token_id':'synthetic-key-id'}
+    assert sso._parse_credential({'token_type':'Bearer','access_token':sign(ordinary,**generic)}).uid == UID
+    assert sso._parse_credential({'token_type':'Bearer','access_token':sign(scoped,**restricted),'refresh_token':'synthetic-ref','refresh_expires_in':500}).key_id == 'synthetic-key-id'
+    with pytest.raises(ValueError):
+        sso._parse_credential({'token_type':'Bearer','access_token':sign(scoped,**generic)})
+    with pytest.raises(ValueError):
+        sso._parse_credential({'token_type':'Bearer','access_token':sign(ordinary,**restricted),'refresh_token':'synthetic-ref','refresh_expires_in':500})

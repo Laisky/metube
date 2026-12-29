@@ -46,6 +46,10 @@ async def test_tenant_http_isolation_same_uid_switch_and_expiry(tmp_path, monkey
     root = tmp_path / 'tenants'
     for i in range(2):
         (root / 'slots' / str(i)).mkdir(parents=True)
+    from Cryptodome.PublicKey import ECC
+    pin = tmp_path / 'ordinary.pem'
+    pin.write_text(ECC.generate(curve='Ed25519').public_key().export_key(format='PEM'))
+    monkeypatch.setenv('TENANT_SSO_PUBLIC_KEY_FILE', str(pin))
     monkeypatch.setenv('TENANT_ROOT', str(root))
     monkeypatch.setenv('TENANT_CAPACITY', '2')
     import tenant_storage

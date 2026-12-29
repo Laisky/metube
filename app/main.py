@@ -1005,8 +1005,15 @@ if TENANT_ROOT:
         raise ValueError('Tenant mode forbids cross-origin access and shared extractor options/presets')
     if config.ALLOW_YTDL_OPTIONS_OVERRIDES or config.ALLOW_PRIVATE_ADDRESSES:
         raise ValueError('Tenant mode forbids user extractor overrides and private destinations')
+    scoped_keys = os.environ.get('TENANT_SCOPED_KEYS', 'false') == 'true'
+    ordinary_pin_path = os.environ.get('TENANT_SSO_PUBLIC_KEY_FILE')
+    scoped_pin_path = os.environ.get('TENANT_SCOPED_SSO_PUBLIC_KEY_FILE')
+    if not ordinary_pin_path or (scoped_keys and not scoped_pin_path):
+        raise ValueError('Tenant mode requires the registered SSO issuer public key pins')
     tenant_sso = LaiskySSO(callback=os.environ.get('TENANT_SSO_CALLBACK', 'https://yt.laisky.com/auth/sso/callback'),
-                           scoped_keys=os.environ.get('TENANT_SCOPED_KEYS', 'false') == 'true')
+                           scoped_keys=scoped_keys,
+                           ordinary_public_key=Path(ordinary_pin_path).read_text(),
+                           scoped_public_key=Path(scoped_pin_path).read_text() if scoped_pin_path else None)
     tenant_sessions = Sessions(tenant_sso)
     tenant_runtime = TenantRuntime(config, QuotaSlots(TENANT_ROOT, capacity=int(os.environ.get('TENANT_CAPACITY', '8'))),
                                    Notifier, MetubeSubscriptionNotifier)
