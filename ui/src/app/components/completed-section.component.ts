@@ -308,7 +308,9 @@ export class CompletedSectionComponent {
       baseDir = this.downloads.configuration["PUBLIC_HOST_AUDIO_URL"];
     }
 
-    if (download.folder) {
+    if (download.job_id) {
+      baseDir += encodeURIComponent(download.job_id) + "/";
+    } else if (download.folder) {
       baseDir += this.encodeFolderPath(download.folder);
     }
 
@@ -407,7 +409,9 @@ export class CompletedSectionComponent {
       baseDir = this.downloads.configuration["PUBLIC_HOST_AUDIO_URL"];
     }
 
-    if (download.folder) {
+    if (download.job_id) {
+      baseDir += encodeURIComponent(download.job_id) + "/";
+    } else if (download.folder) {
       baseDir += this.encodeFolderPath(download.folder);
     }
 

@@ -1,6 +1,7 @@
 
 export interface Download {
   id: string;
+  job_id?: string;
   title: string;
   url: string;
   download_type: string;

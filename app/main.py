@@ -20,6 +20,10 @@ import re
 import signal
 import time
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from tenant_auth import COOKIE as TENANT_COOKIE, Sessions
+from tenant_sso import FLOW_COOKIE, LaiskySSO
+from tenant_runtime import TenantRuntime, TenantLogFilter
+from tenant_storage import QuotaSlots, completed_file, expired
 from watchfiles import awatch
 
 import bg_tasks
@@ -444,6 +448,15 @@ class Config:
         return (True, '')
 
 config = Config()
+TENANT_ROOT = os.environ.get("TENANT_ROOT", "")
+tenant_runtime = None
+tenant_sessions = None
+tenant_sso = None
+_socket_sessions = {}
+_socket_recheck_task = None
+_SOCKET_AUTH_AGE = 5.0
+_TENANT_REQUEST = web.RequestKey("tenant", object)
+_PRINCIPAL_REQUEST = web.RequestKey("principal", object)
 # Align root logger level with Config (keeps a single source of truth).
 # This re-applies the log level after Config loads, in case LOGLEVEL was
 # overridden by config file settings or differs from the environment variable.
@@ -494,6 +507,8 @@ def _sandbox_download(content_type: str) -> bool:
 
 @web.middleware
 async def state_dir_guard(request, handler):
+    if TENANT_ROOT:
+        return await handler(request)
     for prefix, base in (
         (config.URL_PREFIX + 'download/', config.DOWNLOAD_DIR),
         (config.URL_PREFIX + 'audio_download/', config.AUDIO_DOWNLOAD_DIR),
@@ -613,7 +628,51 @@ def _socketio_origin_allowed(origin, environ):
     return False
 
 
-app = web.Application(middlewares=[cross_origin_guard, state_dir_guard])
+@web.middleware
+async def tenant_boundary(request, handler):
+    if not TENANT_ROOT:
+        return await handler(request)
+    path = request.path
+    prefix = config.URL_PREFIX
+    public = {prefix + 'auth/login', prefix + 'auth/sign-in', prefix + 'auth/sso/callback', prefix + 'auth/logout', prefix + 'custom-service-worker.js'}
+    if request.method not in _SAFE_METHODS:
+        origin = request.headers.get('Origin')
+        expected = urlparse(tenant_sso.callback)
+        if origin != f'{expected.scheme}://{expected.netloc}':
+            raise web.HTTPForbidden(reason='Cross-origin request not allowed')
+    if path in public:
+        return await handler(request)
+    try:
+        principal = await tenant_sessions.authenticate(request.cookies.get(TENANT_COOKIE))
+    except web.HTTPUnauthorized:
+        if request.method == 'GET' and path == prefix:
+            raise web.HTTPFound(prefix + 'auth/sign-in')
+        raise
+    request[_TENANT_REQUEST] = await tenant_runtime.by_uid(principal.uid)
+    request[_PRINCIPAL_REQUEST] = principal
+    return await handler(request)
+
+
+def request_tenant(request):
+    return request[_TENANT_REQUEST] if TENANT_ROOT else None
+
+
+def request_queue(request):
+    tenant = request_tenant(request)
+    return tenant.queue if tenant else dqueue
+
+
+def request_config(request):
+    tenant = request_tenant(request)
+    return tenant.config if tenant else config
+
+
+def request_subscriptions(request):
+    tenant = request_tenant(request)
+    return tenant.subscriptions if tenant else submgr
+
+
+app = web.Application(middlewares=[cross_origin_guard, tenant_boundary, state_dir_guard])
 _cors_origins = [o.strip() for o in config.CORS_ALLOWED_ORIGINS.split(',') if o.strip()] if config.CORS_ALLOWED_ORIGINS else []
 if '*' in _cors_origins and len(_cors_origins) > 1:
     log.warning(
@@ -813,38 +872,94 @@ def _migrate_legacy_request(post: dict) -> dict:
             post.get("format"), post.get("quality"), post.get("video_codec"), post.get("subtitle_format")))
     return post
 
+async def _recheck_socket(sid, session):
+    owner, token, _ = session
+    try:
+        principal = await tenant_sessions.authenticate(token)
+        if tenant_runtime.storage.owner_id(principal.uid) != owner:
+            raise web.HTTPUnauthorized()
+    except (web.HTTPUnauthorized, web.HTTPServiceUnavailable):
+        if _socket_sessions.get(sid) == session:
+            _socket_sessions.pop(sid, None)
+            await sio.disconnect(sid)
+        return
+    if _socket_sessions.get(sid) == session:
+        _socket_sessions[sid] = (owner, token, time.monotonic())
+
+
+async def _recheck_sockets():
+    while True:
+        await asyncio.sleep(2)
+        await asyncio.gather(*(_recheck_socket(sid, session) for sid, session in tuple(_socket_sessions.items())))
+
+
+async def tenant_emit(owner, event, payload):
+    if not TENANT_ROOT:
+        await sio.emit(event, payload)
+        return
+    for sid, (socket_owner, token, checked) in list(_socket_sessions.items()):
+        if socket_owner != owner:
+            continue
+        # Never hold every download worker behind a remote authority request
+        # on each progress tick. A bounded background check refreshes grants;
+        # stale or locally revoked sessions receive no private events.
+        if not tenant_sessions.is_local_active(token) or time.monotonic() - checked > _SOCKET_AUTH_AGE:
+            continue
+        await sio.emit(event, payload, to=sid)
+
+
 class Notifier(DownloadQueueNotifier):
+    def __init__(self, owner=None):
+        self.owner = owner
+
     async def added(self, dl):
+        if TENANT_ROOT and expired(dl):
+            return
         log.info(f"Notifier: Download added - {dl.title}")
-        await sio.emit('added', serializer.encode(dl))
+        await tenant_emit(self.owner, 'added', serializer.encode(dl))
 
     async def updated(self, dl):
+        if TENANT_ROOT and expired(dl):
+            return
         log.debug(f"Notifier: Download updated - {dl.title}")
-        await sio.emit('updated', serializer.encode(dl))
+        await tenant_emit(self.owner, 'updated', serializer.encode(dl))
 
     async def completed(self, dl):
+        if TENANT_ROOT and expired(dl):
+            return
         log.info(f"Notifier: Download completed - {dl.title}")
-        await sio.emit('completed', serializer.encode(dl))
+        await tenant_emit(self.owner, 'completed', serializer.encode(dl))
 
     # These two are logged at debug: clearing a completed list of a thousand
     # wrote a thousand lines, and the request itself is logged once.
     async def canceled(self, id):
         log.debug(f"Notifier: Download canceled - {id}")
-        await sio.emit('canceled', serializer.encode(id))
+        await tenant_emit(self.owner, 'canceled', serializer.encode(id))
 
     async def cleared(self, id):
         log.debug(f"Notifier: Download cleared - {id}")
-        await sio.emit('cleared', serializer.encode(id))
+        await tenant_emit(self.owner, 'cleared', serializer.encode(id))
 
-dqueue = DownloadQueue(config, Notifier())
+dqueue = None if TENANT_ROOT else DownloadQueue(config, Notifier())
 
 
 async def _download_queue_startup(app):
-    await dqueue.initialize()
+    global _socket_recheck_task
+    if TENANT_ROOT:
+        await tenant_runtime.startup()
+        _socket_recheck_task = asyncio.create_task(_recheck_sockets())
+    else:
+        await dqueue.initialize()
 
 
 async def _shutdown_download_manager(app):
-    dqueue.close()
+    if TENANT_ROOT:
+        if _socket_recheck_task:
+            _socket_recheck_task.cancel()
+            await asyncio.gather(_socket_recheck_task, return_exceptions=True)
+        await tenant_runtime.shutdown()
+    else:
+        dqueue.close()
     Download.shutdown_manager()
 
 
@@ -869,24 +984,39 @@ app.on_cleanup.append(_shutdown_download_manager)
 
 
 class MetubeSubscriptionNotifier(SubscriptionNotifier):
+    def __init__(self, owner=None):
+        self.owner = owner
+
     async def subscription_added(self, sub: SubscriptionInfo):
         log.info("Subscription added: %s", sub.name)
-        await sio.emit('subscription_added', serializer.encode(sub.to_public_dict()))
+        await tenant_emit(self.owner, 'subscription_added', serializer.encode(sub.to_public_dict()))
 
     async def subscription_updated(self, sub: SubscriptionInfo):
-        await sio.emit('subscription_updated', serializer.encode(sub.to_public_dict()))
+        await tenant_emit(self.owner, 'subscription_updated', serializer.encode(sub.to_public_dict()))
 
     async def subscription_removed(self, sub_id: str):
         log.info("Subscription removed: %s", sub_id)
-        await sio.emit('subscription_removed', serializer.encode(sub_id))
+        await tenant_emit(self.owner, 'subscription_removed', serializer.encode(sub_id))
 
 
-submgr = SubscriptionManager(config, dqueue, MetubeSubscriptionNotifier())
+submgr = None if TENANT_ROOT else SubscriptionManager(config, dqueue, MetubeSubscriptionNotifier())
+if TENANT_ROOT:
+    if config.CORS_ALLOWED_ORIGINS or config.YTDL_OPTIONS_FILE or config.YTDL_OPTIONS_PRESETS_FILE or config.YTDL_OPTIONS_PRESETS or config.YTDL_OPTIONS:
+        raise ValueError('Tenant mode forbids cross-origin access and shared extractor options/presets')
+    if config.ALLOW_YTDL_OPTIONS_OVERRIDES or config.ALLOW_PRIVATE_ADDRESSES:
+        raise ValueError('Tenant mode forbids user extractor overrides and private destinations')
+    tenant_sso = LaiskySSO(callback=os.environ.get('TENANT_SSO_CALLBACK', 'https://yt.laisky.com/auth/sso/callback'),
+                           scoped_keys=os.environ.get('TENANT_SCOPED_KEYS', 'false') == 'true')
+    tenant_sessions = Sessions(tenant_sso)
+    tenant_runtime = TenantRuntime(config, QuotaSlots(TENANT_ROOT, capacity=int(os.environ.get('TENANT_CAPACITY', '8'))),
+                                   Notifier, MetubeSubscriptionNotifier)
+
 
 
 async def _subscription_loop_startup(app):
     """aiohttp on_startup requires awaitable receivers; start_background_loop is sync."""
-    submgr.start_background_loop()
+    if not TENANT_ROOT:
+        submgr.start_background_loop()
 
 
 app.on_startup.append(_subscription_loop_startup)
@@ -967,13 +1097,15 @@ async def _watch_file(path: str, on_change, *, debounce: int = 1600, stop_event=
 
 async def _reload_ytdl_options() -> None:
     success, msg = config.load_ytdl_options()
-    await sio.emit('ytdl_options_changed', serializer.encode(get_options_update_time(success, msg)))
+    if not TENANT_ROOT:
+        await sio.emit('ytdl_options_changed', serializer.encode(get_options_update_time(success, msg)))
 
 
 async def _reload_ytdl_option_presets() -> None:
     success, msg = config.load_ytdl_option_presets()
     # Open pages list the presets by name, so they are told to fetch them again.
-    await sio.emit('ytdl_option_presets_changed', serializer.encode({'success': success, 'msg': msg}))
+    if not TENANT_ROOT:
+        await sio.emit('ytdl_option_presets_changed', serializer.encode({'success': success, 'msg': msg}))
 
 
 async def watch_files():
@@ -1176,7 +1308,13 @@ async def add(request):
         bool(options.folder),
         options.auto_start,
     )
-    status = await dqueue.add(url, options)
+    if TENANT_ROOT:
+        # Limit expansion even if the visitor requests an unbounded playlist.
+        options = options.replace(playlist_item_limit=min(options.playlist_item_limit or 32, 32))
+        async with tenant_runtime.metadata_gate:
+            status = await request_queue(request).add(url, options)
+    else:
+        status = await request_queue(request).add(url, options)
     return web.Response(text=serializer.encode(status))
 
 
@@ -1203,9 +1341,12 @@ async def browse(request):
     )
     playlist_item_limit = _playlist_item_limit_field(post)
     log.info("Received request to browse playlist (item limit %s)", playlist_item_limit)
-    status = await browse_playlist(
-        config, url, playlist_item_limit, ytdl_options_presets, ytdl_options_overrides
-    )
+    if TENANT_ROOT:
+        playlist_item_limit = min(playlist_item_limit or 32, 32)
+        async with tenant_runtime.metadata_gate:
+            status = await browse_playlist(request_config(request), url, playlist_item_limit, ytdl_options_presets, ytdl_options_overrides)
+    else:
+        status = await browse_playlist(config, url, playlist_item_limit, ytdl_options_presets, ytdl_options_overrides)
     return web.Response(text=serializer.encode(status))
 
 
@@ -1218,7 +1359,7 @@ async def presets(request):
 
 @routes.post(config.URL_PREFIX + 'cancel-add')
 async def cancel_add(request):
-    dqueue.cancel_add()
+    request_queue(request).cancel_add()
     return web.Response(text=serializer.encode({'status': 'ok'}), content_type='application/json')
 
 
@@ -1229,7 +1370,11 @@ async def retry(request):
     # record only once it is confirmed re-queued. A batch form would have to
     # report per-id results for the caller to know which ones to remove.
     post = await _read_json_request(request)
-    status = await dqueue.retry(_require_id(post))
+    if TENANT_ROOT:
+        async with tenant_runtime.metadata_gate:
+            status = await request_queue(request).retry(_require_id(post))
+    else:
+        status = await request_queue(request).retry(_require_id(post))
     return web.Response(text=serializer.encode(status), content_type='application/json')
 
 
@@ -1261,19 +1406,28 @@ async def subscribe(request):
     if not clip_given:
         options = options.replace(clip_start=None, clip_end=None)
 
-    result = await submgr.add_subscription(
-        url,
+    if TENANT_ROOT:
+        if len(request_subscriptions(request).list_all()) >= 8:
+            raise web.HTTPTooManyRequests(reason='Tenant subscription capacity reached')
+        options = options.replace(playlist_item_limit=min(options.playlist_item_limit or 32, 32))
+    subscription_args = dict(
+        url=url,
         check_interval_minutes=cic,
         options=options,
         title_regex=post.get('title_regex'),
         skip_subscriber_only=skip_subscriber_only,
     )
+    if TENANT_ROOT:
+        async with tenant_runtime.metadata_gate:
+            result = await request_subscriptions(request).add_subscription(**subscription_args)
+    else:
+        result = await request_subscriptions(request).add_subscription(subscription_args.pop("url"), **subscription_args)
     return web.Response(text=serializer.encode(result))
 
 
 @routes.get(config.URL_PREFIX + 'subscriptions')
 async def subscriptions_list(request):
-    return web.Response(text=serializer.encode([s.to_public_dict() for s in submgr.list_all()]))
+    return web.Response(text=serializer.encode([s.to_public_dict() for s in request_subscriptions(request).list_all()]))
 
 
 @routes.post(config.URL_PREFIX + 'subscriptions/update')
@@ -1291,7 +1445,7 @@ async def subscriptions_update(request):
     if not changes:
         raise web.HTTPBadRequest(reason='no valid fields to update')
     log.info("Subscription update requested for %s: %s", sub_id, sorted(changes.keys()))
-    result = await submgr.update_subscription(str(sub_id), changes)
+    result = await request_subscriptions(request).update_subscription(str(sub_id), changes)
     return web.Response(text=serializer.encode(result))
 
 
@@ -1301,7 +1455,7 @@ async def subscriptions_delete(request):
     ids = post.get('ids')
     if not ids or not isinstance(ids, list):
         raise web.HTTPBadRequest(reason='missing ids list')
-    result = await submgr.delete_subscriptions([str(i) for i in ids])
+    result = await request_subscriptions(request).delete_subscriptions([str(i) for i in ids])
     return web.Response(text=serializer.encode(result))
 
 
@@ -1312,7 +1466,7 @@ async def subscriptions_check(request):
     if ids is not None and not isinstance(ids, list):
         raise web.HTTPBadRequest(reason='ids must be a list')
     log.info("Subscription check-now requested for ids=%s", ids if ids else "all-enabled")
-    result = await submgr.check_now([str(i) for i in ids] if ids else None)
+    result = await request_subscriptions(request).check_now([str(i) for i in ids] if ids else None)
     return web.Response(text=serializer.encode(result))
 
 def _require_id(post: dict) -> str:
@@ -1340,7 +1494,7 @@ async def delete(request):
     delete_files = post.get('delete_files', False)
     if not isinstance(delete_files, bool):
         raise web.HTTPBadRequest(reason="'delete_files' must be a boolean")
-    status = await (dqueue.cancel(ids) if where == 'queue' else dqueue.clear(ids, delete_files=delete_files))
+    status = await (request_queue(request).cancel(ids) if where == 'queue' else request_queue(request).clear(ids, delete_files=delete_files))
     log.info(f"Download delete request processed for {len(ids)} ids, where: {where}")
     log.debug(f"Deleted ids: {ids}")
     return web.Response(text=serializer.encode(status))
@@ -1350,14 +1504,14 @@ async def start(request):
     post = await _read_json_request(request)
     ids = _require_id_list(post)
     log.info(f"Received request to start pending downloads for ids: {ids}")
-    status = await dqueue.start_pending(ids)
+    status = await request_queue(request).start_pending(ids)
     return web.Response(text=serializer.encode(status))
 
 
 COOKIES_PATH = os.path.join(config.STATE_DIR, 'cookies.txt')
 
 
-def warn_if_cookiefile_shadowed():
+def warn_if_cookiefile_shadowed(cfg=None, cookies_path=None):
     """Warn before an uploaded cookies file displaces an operator-configured one.
 
     Uploaded cookies deliberately win: the upload exists so cookies can be
@@ -1371,17 +1525,22 @@ def warn_if_cookiefile_shadowed():
     issued. Must be called before set_runtime_override. See issue #881, where
     the silence cost the reporter days of debugging.
     """
-    configured = config.YTDL_OPTIONS.get('cookiefile')
-    if isinstance(configured, str) and configured and configured != COOKIES_PATH:
+    cfg = cfg or config
+    cookies_path = cookies_path or COOKIES_PATH
+    configured = cfg.YTDL_OPTIONS.get('cookiefile')
+    if isinstance(configured, str) and configured and configured != cookies_path:
         log.warning(
             'Uploaded cookies at %s take precedence over the cookiefile configured in '
             'YTDL_OPTIONS (%s), which will not be used. Delete the uploaded cookies from '
             'the UI to go back to the configured file.',
-            COOKIES_PATH, configured)
+            cookies_path, configured)
 
 
 @routes.post(config.URL_PREFIX + 'upload-cookies')
 async def upload_cookies(request):
+    cfg = request_config(request)
+    tenant = request_tenant(request)
+    cookies_path = tenant.cookies_path if tenant else COOKIES_PATH
     reader = await request.multipart()
     field = await reader.next()
     if field is None or field.name != 'cookies':
@@ -1399,7 +1558,7 @@ async def upload_cookies(request):
             return web.Response(status=400, text=serializer.encode({'status': 'error', 'msg': 'Cookie file too large (max 1MB)'}))
         content.extend(chunk)
 
-    tmp_cookie_path = f"{COOKIES_PATH}.tmp"
+    tmp_cookie_path = f"{cookies_path}.tmp"
     with open(tmp_cookie_path, 'wb') as f:
         f.write(content)
     # Cookies are sensitive auth material; restrict to owner read/write only
@@ -1408,17 +1567,20 @@ async def upload_cookies(request):
         os.chmod(tmp_cookie_path, 0o600)
     except OSError as exc:
         log.warning(f'Could not restrict permissions on cookies file: {exc}')
-    os.replace(tmp_cookie_path, COOKIES_PATH)
-    warn_if_cookiefile_shadowed()
-    config.set_runtime_override('cookiefile', COOKIES_PATH)
+    os.replace(tmp_cookie_path, cookies_path)
+    warn_if_cookiefile_shadowed(cfg, cookies_path)
+    cfg.set_runtime_override('cookiefile', cookies_path)
     log.info(f'Cookies file uploaded ({size} bytes)')
     return web.Response(text=serializer.encode({'status': 'ok', 'msg': f'Cookies uploaded ({size} bytes)'}))
 
 @routes.post(config.URL_PREFIX + 'delete-cookies')
 async def delete_cookies(request):
-    has_uploaded_cookies = os.path.exists(COOKIES_PATH)
-    configured_cookiefile = config.YTDL_OPTIONS.get('cookiefile')
-    has_manual_cookiefile = isinstance(configured_cookiefile, str) and configured_cookiefile and configured_cookiefile != COOKIES_PATH
+    cfg = request_config(request)
+    tenant = request_tenant(request)
+    cookies_path = tenant.cookies_path if tenant else COOKIES_PATH
+    has_uploaded_cookies = os.path.exists(cookies_path)
+    configured_cookiefile = cfg.YTDL_OPTIONS.get('cookiefile')
+    has_manual_cookiefile = isinstance(configured_cookiefile, str) and configured_cookiefile and configured_cookiefile != cookies_path
 
     if not has_uploaded_cookies:
         if has_manual_cookiefile:
@@ -1431,9 +1593,12 @@ async def delete_cookies(request):
             )
         return web.Response(status=400, text=serializer.encode({'status': 'error', 'msg': 'No uploaded cookies to delete'}))
 
-    os.remove(COOKIES_PATH)
-    config.remove_runtime_override('cookiefile')
-    success, msg = config.load_ytdl_options()
+    os.remove(cookies_path)
+    cfg.remove_runtime_override('cookiefile')
+    if TENANT_ROOT:
+        success, msg = True, "Cookies removed"
+    else:
+        success, msg = cfg.load_ytdl_options()
     if not success:
         log.error(f'Cookies file deleted, but failed to reload YTDL_OPTIONS: {msg}')
         return web.Response(status=500, text=serializer.encode({'status': 'error', 'msg': f'Cookies file deleted, but failed to reload YTDL_OPTIONS: {msg}'}))
@@ -1443,9 +1608,12 @@ async def delete_cookies(request):
 
 @routes.get(config.URL_PREFIX + 'cookie-status')
 async def cookie_status(request):
-    configured_cookiefile = config.YTDL_OPTIONS.get('cookiefile')
+    cfg = request_config(request)
+    tenant = request_tenant(request)
+    cookies_path = tenant.cookies_path if tenant else COOKIES_PATH
+    configured_cookiefile = cfg.YTDL_OPTIONS.get('cookiefile')
     has_configured_cookies = isinstance(configured_cookiefile, str) and os.path.exists(configured_cookiefile)
-    has_uploaded_cookies = os.path.exists(COOKIES_PATH)
+    has_uploaded_cookies = os.path.exists(cookies_path)
     exists = has_uploaded_cookies or has_configured_cookies
     return web.Response(text=serializer.encode({'status': 'ok', 'has_cookies': exists}))
 
@@ -1456,17 +1624,21 @@ async def history(request):
     # Served from the in-memory queues (like the socket 'all' event) rather
     # than saved_items(), which reloads and re-compacts the on-disk state on
     # every call.
-    for _, v in dqueue.queue.items():
-        history['queue'].append(v.info)
-    for _, v in dqueue.done.items():
-        history['done'].append(v.info)
-    for _, v in dqueue.pending.items():
-        history['pending'].append(v.info)
+    for _, v in request_queue(request).queue.items():
+        if not TENANT_ROOT or not expired(v.info):
+            history['queue'].append(v.info)
+    for _, v in request_queue(request).done.items():
+        if not TENANT_ROOT or not expired(v.info):
+            history['done'].append(v.info)
+    for _, v in request_queue(request).pending.items():
+        if not TENANT_ROOT or not expired(v.info):
+            history['pending'].append(v.info)
 
     log.info("Sending download history")
     return web.Response(text=serializer.encode(history))
 
-async def _emit_connect_finish(sid):
+async def _emit_connect_finish(sid, cfg=None):
+    cfg = cfg or config
     """Slow connect-finish events, dispatched off the connect-ACK path.
 
     The socket.io connect ACK is sent only after the ``connect`` handler
@@ -1479,15 +1651,29 @@ async def _emit_connect_finish(sid):
     connects instantly, receiving the directory list a moment later.
     """
     loop = asyncio.get_running_loop()
-    if config.CUSTOM_DIRS:
-        dirs = await loop.run_in_executor(None, get_custom_dirs)
+    if cfg.CUSTOM_DIRS:
+        dirs = await loop.run_in_executor(None, get_custom_dirs, cfg) if TENANT_ROOT else await loop.run_in_executor(None, get_custom_dirs)
         await sio.emit('custom_dirs', serializer.encode(dirs), to=sid)
-    if config.YTDL_OPTIONS_FILE:
+    if cfg.YTDL_OPTIONS_FILE:
         options_update = await loop.run_in_executor(None, get_options_update_time)
         await sio.emit('ytdl_options_changed', serializer.encode(options_update), to=sid)
 
 @sio.event
 async def connect(sid, environ):
+    tenant = None
+    if TENANT_ROOT:
+        from http.cookies import SimpleCookie
+        cookies = SimpleCookie(environ.get('HTTP_COOKIE', ''))
+        token = cookies[TENANT_COOKIE].value if TENANT_COOKIE in cookies else None
+        try:
+            principal = await tenant_sessions.authenticate(token)
+            tenant = await tenant_runtime.by_uid(principal.uid)
+        except (web.HTTPUnauthorized, web.HTTPServiceUnavailable):
+            return False
+        _socket_sessions[sid] = (tenant.owner, token, time.monotonic())
+    cfg = tenant.config if tenant else config
+    queue = tenant.queue if tenant else dqueue
+    subscriptions = tenant.subscriptions if tenant else submgr
     log.info(f"Client connected: {sid}")
     # Gather + serialize on the event loop: ``dqueue.get()`` iterates the queue
     # dicts and the encoder reads ``DownloadInfo`` objects the progress hooks
@@ -1497,16 +1683,27 @@ async def connect(sid, environ):
     # handshake -- ``_save_dict_async`` serializes on the loop for the same
     # reason. 'all' goes out first: the UI populates its state from it before
     # the finer-grained events that may follow.
-    await sio.emit('all', serializer.encode(dqueue.get()), to=sid)
-    await sio.emit('subscriptions_all', serializer.encode([s.to_public_dict() for s in submgr.list_all()]), to=sid)
+    snapshot = queue.get()
+    if TENANT_ROOT:
+        snapshot = tuple([(key, info) for key, info in group if not expired(info)] for group in snapshot)
+    await sio.emit('all', serializer.encode(snapshot), to=sid)
+    await sio.emit('subscriptions_all', serializer.encode([s.to_public_dict() for s in subscriptions.list_all()]), to=sid)
     await sio.emit('formats', serializer.encode(format_catalog.public_catalog()), to=sid)
-    await sio.emit('configuration', serializer.encode(config.frontend_safe()), to=sid)
+    frontend_config = cfg.frontend_safe()
+    if TENANT_ROOT:
+        frontend_config["AUTHENTICATED_TENANTS"] = True
+        frontend_config["SCOPED_KEYS"] = tenant_sso.scoped_keys
+    await sio.emit('configuration', serializer.encode(frontend_config), to=sid)
     # The slow directory / ytdl-options emits must NOT be awaited here: the
     # connect ACK is sent only when this handler returns, so awaiting them
     # would delay the handshake past the engine.io ping window. Dispatch them
     # as a background task (strong-referenced, failures logged) so the ACK
     # goes out immediately.
-    bg_tasks.create_task(_emit_connect_finish(sid), name=f"connect_finish_{sid}")
+    bg_tasks.create_task(_emit_connect_finish(sid, cfg), name=f"connect_finish_{sid}")
+
+@sio.event
+async def disconnect(sid, reason=None):
+    _socket_sessions.pop(sid, None)
 
 _CUSTOM_DIRS_CACHE_TTL_SECONDS = 5
 # (key, time, value) of the last listing; a connect storm reuses it.
@@ -1533,10 +1730,11 @@ def _list_subdirs(base: str) -> list[str]:
     return dirs
 
 
-def get_custom_dirs():
+def get_custom_dirs(cfg=None):
+    cfg = cfg or config
     global _custom_dirs_cache
     now = time.monotonic()
-    key = (config.DOWNLOAD_DIR, config.AUDIO_DOWNLOAD_DIR, config.CUSTOM_DIRS_EXCLUDE_REGEX)
+    key = (cfg.DOWNLOAD_DIR, cfg.AUDIO_DOWNLOAD_DIR, cfg.CUSTOM_DIRS_EXCLUDE_REGEX)
     if (
         _custom_dirs_cache is not None
         and _custom_dirs_cache[0] == key
@@ -1544,10 +1742,10 @@ def get_custom_dirs():
     ):
         return _custom_dirs_cache[2]
 
-    download_dir = _list_subdirs(config.DOWNLOAD_DIR)
+    download_dir = _list_subdirs(cfg.DOWNLOAD_DIR)
     audio_download_dir = download_dir
-    if config.DOWNLOAD_DIR != config.AUDIO_DOWNLOAD_DIR:
-        audio_download_dir = _list_subdirs(config.AUDIO_DOWNLOAD_DIR)
+    if cfg.DOWNLOAD_DIR != cfg.AUDIO_DOWNLOAD_DIR:
+        audio_download_dir = _list_subdirs(cfg.AUDIO_DOWNLOAD_DIR)
 
     result = {
         "download_dir": download_dir,
@@ -1561,7 +1759,12 @@ def get_custom_dirs():
 
 @routes.get(config.URL_PREFIX)
 async def index(request):
-    response = web.FileResponse(os.path.join(config.BASE_DIR, 'ui/dist/metube/browser/index.html'))
+    index_path = Path(config.BASE_DIR) / 'ui/dist/metube/browser/index.html'
+    if TENANT_ROOT:
+        html = index_path.read_text(encoding='utf-8').replace('</head>', '<meta name="metube-tenant-mode" content="true"></head>', 1)
+        response = web.Response(text=html, content_type='text/html')
+    else:
+        response = web.FileResponse(index_path)
     if 'metube_theme' not in request.cookies:
         response.set_cookie('metube_theme', config.DEFAULT_THEME)
     return response
@@ -1592,8 +1795,82 @@ if config.URL_PREFIX != '/':
     async def index_redirect_dir(request):
         return web.HTTPFound(config.URL_PREFIX)
 
-routes.static(config.URL_PREFIX + 'download/', config.DOWNLOAD_DIR, show_index=config.DOWNLOAD_DIRS_INDEXABLE)
-routes.static(config.URL_PREFIX + 'audio_download/', config.AUDIO_DOWNLOAD_DIR, show_index=config.DOWNLOAD_DIRS_INDEXABLE)
+if TENANT_ROOT:
+    @routes.get(config.URL_PREFIX + 'download/{relative:.*}')
+    @routes.get(config.URL_PREFIX + 'audio_download/{relative:.*}')
+    async def tenant_file(request):
+        tenant = request_tenant(request)
+        path = completed_file(tenant.queue, Path(tenant.config.DOWNLOAD_DIR), request.match_info['relative'])
+        if path is None:
+            raise web.HTTPNotFound()
+        return web.FileResponse(path, headers={'Cache-Control': 'private, no-store'})
+
+    @routes.get(config.URL_PREFIX + 'index.html')
+    async def tenant_index_alias(request):
+        raise web.HTTPFound(config.URL_PREFIX)
+
+    @routes.get(config.URL_PREFIX + 'custom-service-worker.js')
+    async def tenant_service_worker_retirement(request):
+        # A pre-tenant PWA may still be controlling this origin. Retire that
+        # worker without allowing it to cache authenticated navigation.
+        return web.Response(content_type='application/javascript', text="""
+self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
+self.addEventListener('activate', event => event.waitUntil((async () => {
+  for (const key of await caches.keys()) {
+    if (key.startsWith('ngsw:')) await caches.delete(key);
+  }
+  await self.clients.claim();
+  await self.registration.unregister();
+})()));
+""")
+
+    @routes.get(config.URL_PREFIX + 'auth/sign-in')
+    async def tenant_sign_in(request):
+        methods = '<a href="login">Continue with Laisky SSO</a>'
+        if tenant_sso.scoped_keys:
+            methods += '<a href="login?key_login=1">Use an API key</a>'
+        html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · MeTube</title><style>body{font:16px system-ui,sans-serif;background:#f5f7fa;color:#263349;display:grid;place-items:center;min-height:90vh;margin:0}main{max-width:28rem;padding:2rem}a{display:block;padding:.9rem 1rem;border:1px solid #8194b0;border-radius:6px;margin:1rem 0;color:#204b80;text-decoration:none}p{line-height:1.5}</style></head><body><main><h1>MeTube</h1><p>Sign in to access your own downloads. Files are retained for up to seven days; storage is limited to 256 MiB per account.</p>' + methods + '</main></body></html>'
+        return web.Response(text=html, content_type='text/html', headers={'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"})
+
+    @routes.get(config.URL_PREFIX + 'auth/login')
+    async def tenant_login(request):
+        cookie, location = tenant_sso.begin(key_login=request.query.get("key_login") == "1")
+        result = web.HTTPFound(location)
+        result.set_cookie(FLOW_COOKIE, cookie, secure=True, httponly=True, samesite='Lax', path='/', max_age=300)
+        return result
+
+    @routes.get(config.URL_PREFIX + 'auth/sso/callback')
+    async def tenant_callback(request):
+        try:
+            handle = await tenant_sso.redeem(request.cookies.get(FLOW_COOKIE), request.query.get('sso_state'), request.query.get('sso_code'))
+            token, principal = await tenant_sessions.accept_handle(handle)
+            await tenant_runtime.by_uid(principal.uid)
+        except (OSError, ValueError):
+            raise web.HTTPServiceUnavailable(reason='Identity authority unavailable') from None
+        old_handle = tenant_sessions.logout(request.cookies.get(TENANT_COOKIE))
+        if old_handle:
+            await tenant_sso.revoke(old_handle)
+        result = web.HTTPFound(config.URL_PREFIX)
+        result.set_cookie(FLOW_COOKIE, '', path='/', secure=True, httponly=True, samesite='Lax', max_age=0)
+        result.set_cookie(TENANT_COOKIE, token, secure=True, httponly=True, samesite='Lax', path='/', max_age=86400)
+        return result
+
+    @routes.post(config.URL_PREFIX + 'auth/logout')
+    async def tenant_logout(request):
+        token = request.cookies.get(TENANT_COOKIE)
+        old_handle = tenant_sessions.logout(token)
+        if old_handle:
+            await tenant_sso.revoke(old_handle)
+        for sid, (_, socket_token, _) in list(_socket_sessions.items()):
+            if socket_token == token:
+                _socket_sessions.pop(sid, None)
+                await sio.disconnect(sid)
+        result = web.HTTPFound(config.URL_PREFIX + 'auth/sign-in')
+        result.set_cookie(TENANT_COOKIE, '', path='/', secure=True, httponly=True, samesite='Lax', max_age=0)
+        return result
+else:
+    routes.static(config.URL_PREFIX + 'download/', config.DOWNLOAD_DIR, show_index=config.DOWNLOAD_DIRS_INDEXABLE)
+    routes.static(config.URL_PREFIX + 'audio_download/', config.AUDIO_DOWNLOAD_DIR, show_index=config.DOWNLOAD_DIRS_INDEXABLE)
 routes.static(config.URL_PREFIX, os.path.join(config.BASE_DIR, 'ui/dist/metube/browser'))
 try:
     app.add_routes(routes)
@@ -1620,6 +1897,12 @@ app.router.add_route('OPTIONS', config.URL_PREFIX + 'upload-cookies', add_cors)
 app.router.add_route('OPTIONS', config.URL_PREFIX + 'delete-cookies', add_cors)
 
 async def on_prepare(request, response):
+    if TENANT_ROOT:
+        static_name = request.path.removeprefix(config.URL_PREFIX)
+        immutable_asset = re.fullmatch(r"(?:main|polyfills|chunk|styles)-[A-Z0-9]{8,}\.(?:js|css)", static_name)
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if immutable_asset and response.status in (200, 304) else "private, no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return
     origin = request.headers.get('Origin')
     if not origin or not _cors_origins:
         return
@@ -1686,20 +1969,24 @@ async def download_headers(request, response):
 app.on_response_prepare.append(download_headers)
 
 def isAccessLogEnabled():
-    if config.ENABLE_ACCESSLOG:
+    if config.ENABLE_ACCESSLOG and not TENANT_ROOT:
         return access_logger
     else:
         return None
 
 if __name__ == '__main__':
     logging.getLogger().setLevel(parseLogLevel(config.LOGLEVEL) or logging.INFO)
+    if TENANT_ROOT:
+        logging.getLogger().setLevel(logging.WARNING)
+        for handler in logging.getLogger().handlers:
+            handler.addFilter(TenantLogFilter())
     # An empty HOST binds every interface on both stacks; print the '*' spelling
     # that selects it rather than a bare ':8081'.
     log.info(f"Listening on {config.HOST or '*'}:{config.PORT}")
 
 
     # Auto-detect cookie file on startup
-    if os.path.exists(COOKIES_PATH):
+    if not TENANT_ROOT and os.path.exists(COOKIES_PATH):
         warn_if_cookiefile_shadowed()
         config.set_runtime_override('cookiefile', COOKIES_PATH)
         log.info(f'Cookie file detected at {COOKIES_PATH}')

@@ -1,0 +1,54 @@
+"""Synthetic authority behavior, no real credentials or network."""
+import pytest
+from aiohttp import web
+from tenant_auth import Principal, Sessions
+
+
+class FakeAuthority:
+    def __init__(self):
+        self.keys = {'fake-a1': 'handle-a1', 'fake-a2': 'handle-a2', 'fake-b': 'handle-b'}
+        self.principals = {
+            'handle-a1': Principal('account-a', 'key-a1', 10000),
+            'handle-a2': Principal('account-a', 'key-a2', 10000),
+            'handle-b': Principal('account-b', 'key-b', 10000),
+        }
+
+    async def exchange_key(self, key):
+        return self.keys.get(key)
+
+    async def inspect(self, handle):
+        return self.principals.get(handle)
+
+
+@pytest.mark.asyncio
+async def test_keys_share_account_but_other_accounts_isolated():
+    authority = FakeAuthority()
+    sessions = Sessions(authority, clock=lambda: 1)
+    a1, p1 = await sessions.accept_handle('handle-a1')
+    a2, p2 = await sessions.accept_handle('handle-a2')
+    b, p3 = await sessions.accept_handle('handle-b')
+    assert p1.uid == p2.uid != p3.uid
+    assert a1 != a2 != b
+    assert await sessions.authenticate(a1) == p1
+    assert await sessions.authenticate(a2) == p2
+    assert await sessions.authenticate(b) == p3
+    assert all('fake-' not in repr(s) for s in sessions._sessions.values())
+    authority.principals.pop('handle-a1')
+    with pytest.raises(web.HTTPUnauthorized):
+        await sessions.authenticate(a1)
+    assert await sessions.authenticate(a2) == p2
+    sessions.logout(a2)
+    with pytest.raises(web.HTTPUnauthorized):
+        await sessions.authenticate(a2)
+    with pytest.raises(web.HTTPUnauthorized):
+        await sessions.accept_handle('invalid-handle')
+
+
+@pytest.mark.asyncio
+async def test_reassigned_handle_does_not_move_session_across_accounts():
+    authority = FakeAuthority()
+    sessions = Sessions(authority, clock=lambda: 1)
+    token, _ = await sessions.accept_handle('handle-a1')
+    authority.principals['handle-a1'] = authority.principals['handle-b']
+    with pytest.raises(web.HTTPUnauthorized):
+        await sessions.authenticate(token)

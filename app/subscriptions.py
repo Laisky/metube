@@ -609,15 +609,17 @@ class SubscriptionNotifier:
 
 
 class SubscriptionManager:
-    def __init__(self, config, download_queue, notifier: SubscriptionNotifier):
+    def __init__(self, config, download_queue, notifier: SubscriptionNotifier, *, metadata_gate=None, max_subscriptions=None):
         self.config = config
         self.dqueue = download_queue
         self.notifier = notifier
+        self._metadata_gate = metadata_gate
+        self._max_subscriptions = max_subscriptions
         pdir = config.STATE_DIR
         if not os.path.isdir(pdir):
             os.makedirs(pdir, exist_ok=True)
         self._path = os.path.join(pdir, "subscriptions.json")
-        self._store = AtomicJsonStore(self._path, kind="subscriptions")
+        self._store = AtomicJsonStore(self._path, kind="subscriptions", max_bytes=2 * 1024 * 1024 if metadata_gate is not None else None)
         self._subs: dict[str, SubscriptionInfo] = {}
         self._url_index: dict[str, str] = {}  # normalized url -> id
         self._pending_urls: set[str] = set()
@@ -768,7 +770,12 @@ class SubscriptionManager:
 
         async def _guarded(sub: SubscriptionInfo) -> None:
             async with sem:
-                await self._check_one_unlocked(sub)
+                global_gate = self._metadata_gate
+                if global_gate is not None:
+                    async with global_gate:
+                        await self._check_one_unlocked(sub)
+                else:
+                    await self._check_one_unlocked(sub)
 
         results = await asyncio.gather(
             *(_guarded(sub) for sub in subs), return_exceptions=True
@@ -826,6 +833,8 @@ class SubscriptionManager:
         async with self._lock:
             if url in self._url_index or url in self._pending_urls:
                 return {"status": "error", "msg": "This URL is already subscribed"}
+            if self._max_subscriptions is not None and len(self._subs) + len(self._pending_urls) >= self._max_subscriptions:
+                return {"status": "error", "msg": "Tenant subscription capacity reached"}
             self._pending_urls.add(url)
 
         try:

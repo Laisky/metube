@@ -3248,3 +3248,32 @@ async def test_a_single_add_is_on_disk_before_it_returns(dq_env):
     await dq.add_entry(entry, DownloadOptions(auto_start=False))
     assert _stored_keys(dq.pending) == [url]
     dq.close()
+
+
+@pytest.mark.asyncio
+async def test_tenant_admission_is_bounded_and_zero_cost_with_distinct_job_storage(dq_env):
+    dq_env.TEMP_DIR = os.path.join(os.path.dirname(dq_env.DOWNLOAD_DIR), 'temp')
+    os.makedirs(dq_env.TEMP_DIR)
+    dq = DownloadQueue(dq_env, AsyncMock(), tenant_global_semaphore=asyncio.Semaphore(2), tenant_job_limit=1)
+    def synthetic_extract(self, url, *_args, **_kwargs):
+        return {'_type':'video', 'id':'same-title', 'title':'Synthetic media', 'url':url, 'webpage_url':url}
+    urls = ['https://example.com/watch?v=fixture1', 'https://example.com/watch?v=fixture2']
+    try:
+        with patch.object(DownloadQueue, '_DownloadQueue__extract_info', synthetic_extract):
+            results = await asyncio.gather(*(dq.add(url, DownloadOptions(auto_start=False)) for url in urls))
+        assert sorted(result['status'] for result in results) == ['error','ok']
+        key, entry = list(dq.pending.items())[0]
+        assert re.fullmatch(r'[0-9a-f]{32}', entry.info.job_id)
+        assert entry.info.price_usd == 0
+        assert dq.pending.saved_items()[0][1].price_usd == 0
+        assert entry.download_dir.endswith('/.jobs/' + entry.info.job_id)
+        assert entry.temp_dir.endswith('/' + entry.info.job_id)
+        with patch.object(DownloadQueue, '_DownloadQueue__extract_info', side_effect=yt_dlp.utils.YoutubeDLError('synthetic failure')):
+            assert (await dq.add('https://example.com/failed', DownloadOptions(auto_start=False)))['status'] == 'error'
+        assert not list(dq.done.items()), 'failed admission must not bypass bounded queue'
+        await dq.cancel([key])
+        assert not os.path.exists(entry.download_dir) and not os.path.exists(entry.temp_dir)
+        with patch.object(DownloadQueue, '_DownloadQueue__extract_info', synthetic_extract):
+            assert (await dq.add(urls[0], DownloadOptions(auto_start=False, folder='.jobs/reserved')))['status'] == 'error'
+    finally:
+        dq.close()

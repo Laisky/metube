@@ -24,6 +24,9 @@ export class NavbarComponent implements OnInit, OnDestroy {
   private cdr = inject(ChangeDetectorRef);
   private destroyRef = inject(DestroyRef);
 
+  authenticatedTenants = false;
+  scopedKeys = false;
+  signOutFailed = false;
   activeDownloads = 0;
   queuedDownloads = 0;
   completedDownloads = 0;
@@ -52,12 +55,36 @@ export class NavbarComponent implements OnInit, OnDestroy {
     this.activeTheme = this.getPreferredTheme();
     // Entries that were loaded before this component was created.
     this.updateMetrics();
+    this.authenticatedTenants = this.downloads.configuration['AUTHENTICATED_TENANTS'] === true;
+    this.scopedKeys = this.downloads.configuration['SCOPED_KEYS'] === true;
+    this.downloads.configurationChanged.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(config => {
+      this.authenticatedTenants = config['AUTHENTICATED_TENANTS'] === true;
+      this.scopedKeys = config['SCOPED_KEYS'] === true;
+      this.cdr.markForCheck();
+    });
     merge(this.downloads.queueChanged, this.downloads.doneChanged, this.downloads.updated)
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe(() => {
         this.updateMetrics();
         this.cdr.markForCheck();
       });
+  }
+
+  async signOut() {
+    this.signOutFailed = false;
+    try {
+      // A form navigation under a no-referrer policy can carry Origin: null.
+      // A same-origin fetch provides a verifiable origin and keeps the
+      // server's CSRF guard strict. The root URL contains no credential.
+      const response = await fetch('auth/logout', {
+        method: 'POST', credentials: 'same-origin', referrerPolicy: 'strict-origin',
+      });
+      if (!response.ok) throw new Error('Sign-out failed');
+      window.location.assign('auth/sign-in');
+    } catch {
+      this.signOutFailed = true;
+      this.cdr.markForCheck();
+    }
   }
 
   ngOnInit() {

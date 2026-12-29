@@ -13,6 +13,8 @@ describe('NavbarComponent', () => {
     queueChanged: Subject<void>;
     doneChanged: Subject<void>;
     updated: Subject<void>;
+    configuration: Record<string, unknown>;
+    configurationChanged: Subject<Record<string, unknown>>;
   };
   let prefersDark: boolean;
   const matchMediaBefore = Object.getOwnPropertyDescriptor(window, 'matchMedia');
@@ -34,6 +36,8 @@ describe('NavbarComponent', () => {
       queueChanged: new Subject<void>(),
       doneChanged: new Subject<void>(),
       updated: new Subject<void>(),
+      configuration: {},
+      configurationChanged: new Subject<Record<string, unknown>>(),
     };
     Object.defineProperty(window, 'matchMedia', {
       writable: true,
@@ -66,6 +70,19 @@ describe('NavbarComponent', () => {
     Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('.metric')).map((m) => m.textContent?.trim());
 
   const entry = (status: string, speed = 0) => ({ status, speed }) as unknown as Download;
+
+  it('shows account controls only when tenant mode and scoped key login are advertised', () => {
+    const fixture = create();
+    const visible = () => (fixture.nativeElement as HTMLElement).textContent ?? '';
+    expect(visible()).not.toContain('Sign out');
+    downloads.configurationChanged.next({ AUTHENTICATED_TENANTS: true, SCOPED_KEYS: false });
+    fixture.detectChanges();
+    expect(visible()).toContain('Sign out');
+    expect(visible()).not.toContain('Switch API key');
+    downloads.configurationChanged.next({ AUTHENTICATED_TENANTS: true, SCOPED_KEYS: true });
+    fixture.detectChanges();
+    expect((fixture.nativeElement as HTMLElement).querySelector('a[href="auth/login?key_login=1"]')).not.toBeNull();
+  });
 
   it('counts the downloads that were loaded before it was created', () => {
     downloads.queue.set('a', entry('downloading', 2048));
