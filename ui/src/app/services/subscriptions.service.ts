@@ -34,6 +34,11 @@ export class SubscriptionsService {
   }
 
   constructor() {
+    this.socket.fromEvent('disconnect')
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe(() => {
+        if (document.querySelector('meta[name="metube-tenant-mode"]')) this.publishList([]);
+      });
     this.socket
       .fromEvent('subscriptions_all')
       .pipe(takeUntilDestroyed(this.destroyRef))

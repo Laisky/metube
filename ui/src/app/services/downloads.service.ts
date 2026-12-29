@@ -94,6 +94,23 @@ export class DownloadsService {
   customDirs: Record<string, string[]> = {};
 
   constructor() {
+    this.socket.fromEvent('disconnect')
+    .pipe(takeUntilDestroyed())
+    .subscribe((reason: string) => {
+      if (this.configuration['AUTHENTICATED_TENANTS'] !== true && !document.querySelector('meta[name="metube-tenant-mode"]')) return;
+      this.loading = true;
+      this.queue.clear();
+      this.done.clear();
+      this.customDirs = {};
+      this.queueChanges.next();
+      this.doneChanges.next();
+      // The old grant may have been logged out or switched in a different tab.
+      // Reload using the current host-only session rather than keeping that
+      // tab's previously authorized private state on screen.
+      if (reason === 'io server disconnect') {
+        window.location.replace(new URL('./', document.baseURI).toString());
+      }
+    });
     this.socket.fromEvent('all')
     .pipe(takeUntilDestroyed())
     .subscribe((strdata: string) => {
