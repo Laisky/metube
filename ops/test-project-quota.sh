@@ -8,8 +8,13 @@ mkdir "$work/mount" "$work/run"
 sudo chown root:1000 "$work/run"
 sudo chmod 0750 "$work/run"
 cleanup() {
-  if [[ -f "$work/allocator.pid" ]]; then
-    sudo kill -TERM "$(cat "$work/allocator.pid")" 2>/dev/null || true
+  # The hosted runner UID is deliberately not the worker UID/group.
+  # Read root-created PID and readiness entries as operator, not as runner.
+  if sudo test -f "$work/allocator.pid"; then
+    sudo kill -TERM "$(sudo cat "$work/allocator.pid")" 2>/dev/null || true
+  fi
+  if [[ -n "${allocator_launcher:-}" ]]; then
+    wait "$allocator_launcher" 2>/dev/null || true
   fi
   if mountpoint -q "$work/mount"; then
     sudo umount "$work/mount"
@@ -29,11 +34,12 @@ sudo chmod 755 "$work/mount"
 sudo sh -c 'umask 077; echo $$ > "$1"; exec python3 "$2" --root "$3" --socket "$4"' _ \
  "$work/allocator.pid" "$root/ops/quota_allocator.py" "$work/mount" "$work/run/allocator.sock" \
  > "$work/allocator.log" 2>&1 &
+allocator_launcher=$!
 for i in $(seq 1 40); do
-  [[ -S "$work/run/allocator.sock" ]] && break
+  sudo test -S "$work/run/allocator.sock" && break
   sleep .2
 done
-if [[ ! -S "$work/run/allocator.sock" ]]; then
+if ! sudo test -S "$work/run/allocator.sock"; then
   cat "$work/allocator.log"
   exit 1
 fi
