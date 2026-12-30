@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from tenant_auth import COOKIE as TENANT_COOKIE, Sessions
 from tenant_sso import FLOW_COOKIE, LaiskySSO
 from tenant_runtime import TenantRuntime, TenantLogFilter
-from tenant_storage import QuotaSlots, completed_file, expired
+from tenant_storage import DirectoryStorage, completed_file, expired
 from watchfiles import awatch
 
 import bg_tasks
@@ -648,9 +648,10 @@ async def tenant_boundary(request, handler):
         if request.method == 'GET' and path == prefix:
             raise web.HTTPFound(prefix + 'auth/sign-in')
         raise
-    request[_TENANT_REQUEST] = await tenant_runtime.by_uid(principal.uid)
-    request[_PRINCIPAL_REQUEST] = principal
-    return await handler(request)
+    async with tenant_runtime.lease_identity(principal.namespace) as tenant:
+        request[_TENANT_REQUEST] = tenant
+        request[_PRINCIPAL_REQUEST] = principal
+        return await handler(request)
 
 
 def request_tenant(request):
@@ -876,7 +877,7 @@ async def _recheck_socket(sid, session):
     owner, token, _ = session
     try:
         principal = await tenant_sessions.authenticate(token)
-        if tenant_runtime.storage.owner_id(principal.uid) != owner:
+        if tenant_runtime.storage.owner_id(principal.namespace) != owner:
             raise web.HTTPUnauthorized()
     except (web.HTTPUnauthorized, web.HTTPServiceUnavailable):
         if _socket_sessions.get(sid) == session:
@@ -1015,7 +1016,7 @@ if TENANT_ROOT:
                            ordinary_public_key=Path(ordinary_pin_path).read_text(),
                            scoped_public_key=Path(scoped_pin_path).read_text() if scoped_pin_path else None)
     tenant_sessions = Sessions(tenant_sso)
-    tenant_runtime = TenantRuntime(config, QuotaSlots(TENANT_ROOT, capacity=int(os.environ.get('TENANT_CAPACITY', '8'))),
+    tenant_runtime = TenantRuntime(config, DirectoryStorage(TENANT_ROOT),
                                    Notifier, MetubeSubscriptionNotifier)
 
 
@@ -1565,6 +1566,9 @@ async def upload_cookies(request):
             return web.Response(status=400, text=serializer.encode({'status': 'error', 'msg': 'Cookie file too large (max 1MB)'}))
         content.extend(chunk)
 
+    if tenant and await tenant.queue._tenant_available() < size:
+        return web.Response(status=507, text=serializer.encode({'status': 'error', 'msg': 'Tenant storage is full'}))
+
     tmp_cookie_path = f"{cookies_path}.tmp"
     with open(tmp_cookie_path, 'wb') as f:
         f.write(content)
@@ -1674,10 +1678,16 @@ async def connect(sid, environ):
         token = cookies[TENANT_COOKIE].value if TENANT_COOKIE in cookies else None
         try:
             principal = await tenant_sessions.authenticate(token)
-            tenant = await tenant_runtime.by_uid(principal.uid)
+            async with tenant_runtime.lease_identity(principal.namespace) as tenant:
+                _socket_sessions[sid] = (tenant.owner, token, time.monotonic())
+                await _emit_initial_socket_state(sid, tenant)
+            return
         except (web.HTTPUnauthorized, web.HTTPServiceUnavailable):
+            _socket_sessions.pop(sid, None)
             return False
-        _socket_sessions[sid] = (tenant.owner, token, time.monotonic())
+    await _emit_initial_socket_state(sid, None)
+
+async def _emit_initial_socket_state(sid, tenant):
     cfg = tenant.config if tenant else config
     queue = tenant.queue if tenant else dqueue
     subscriptions = tenant.subscriptions if tenant else submgr
@@ -1836,7 +1846,7 @@ self.addEventListener('activate', event => event.waitUntil((async () => {
         methods = '<a href="login">Continue with Laisky SSO</a>'
         if tenant_sso.scoped_keys:
             methods += '<a href="login?key_login=1">Use an API key</a>'
-        html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · MeTube</title><style>body{font:16px system-ui,sans-serif;background:#f5f7fa;color:#263349;display:grid;place-items:center;min-height:90vh;margin:0}main{max-width:28rem;padding:2rem}a{display:block;padding:.9rem 1rem;border:1px solid #8194b0;border-radius:6px;margin:1rem 0;color:#204b80;text-decoration:none}p{line-height:1.5}</style></head><body><main><h1>MeTube</h1><p>Sign in to access your own downloads. Files are retained for up to seven days; storage is limited to 256 MiB per account.</p>' + methods + '</main></body></html>'
+        html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · MeTube</title><style>body{font:16px system-ui,sans-serif;background:#f5f7fa;color:#263349;display:grid;place-items:center;min-height:90vh;margin:0}main{max-width:28rem;padding:2rem}a{display:block;padding:.9rem 1rem;border:1px solid #8194b0;border-radius:6px;margin:1rem 0;color:#204b80;text-decoration:none}p{line-height:1.5}</style></head><body><main><h1>MeTube</h1><p>Sign in to access your own downloads. Files are retained for up to seven days; storage is limited to 256 MiB per API key or ordinary sign-in. Keys have separate download histories.</p>' + methods + '</main></body></html>'
         return web.Response(text=html, content_type='text/html', headers={'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"})
 
     @routes.get(config.URL_PREFIX + 'auth/login')
@@ -1848,11 +1858,18 @@ self.addEventListener('activate', event => event.waitUntil((async () => {
 
     @routes.get(config.URL_PREFIX + 'auth/sso/callback')
     async def tenant_callback(request):
+        handle = token = None
         try:
             handle = await tenant_sso.redeem(request.cookies.get(FLOW_COOKIE), request.query.get('sso_state'), request.query.get('sso_code'))
             token, principal = await tenant_sessions.accept_handle(handle)
-            await tenant_runtime.by_uid(principal.uid)
-        except (OSError, ValueError):
+            await tenant_runtime.ensure_identity(principal.namespace)
+        except (OSError, ValueError, web.HTTPException) as exc:
+            if token:
+                tenant_sessions.logout(token)
+            if handle:
+                await tenant_sso.revoke(handle)
+            if isinstance(exc, web.HTTPException):
+                raise
             raise web.HTTPServiceUnavailable(reason='Identity authority unavailable') from None
         old_handle = tenant_sessions.logout(request.cookies.get(TENANT_COOKIE))
         if old_handle:

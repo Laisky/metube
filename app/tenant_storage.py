@@ -1,11 +1,10 @@
-"""Bounded durable tenant storage. Only verified authority UIDs allocate slots."""
+"""Private, hash-sharded tenant storage for verified identities."""
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
-import tempfile
+import stat
 import time
 from pathlib import Path
 
@@ -13,116 +12,114 @@ from aiohttp import web
 
 QUOTA_BYTES = 256 * 1024 * 1024
 RETENTION_SECONDS = 7 * 24 * 3600
-METADATA_BYTES_PER_TENANT = 32 * 1024 * 1024
+class DirectoryStorage:
+    """Hash-sharded, persistent tenant directories under a single private root."""
 
-
-def _verify_slot(path: Path) -> int:
-    # The application never provisions privileged mounts. Operator allocates
-    # dedicated persistent filesystems outside the service, with no more than
-    # 256 MiB available to media and temp data combined. Do not silently use
-    # a plain directory if a mount vanished after a host reboot.
-    if not path.is_mount() or path.is_symlink():
-        raise ValueError("tenant data slot is not a dedicated mounted filesystem")
-    stat = os.statvfs(path)
-    if stat.f_blocks * stat.f_frsize > QUOTA_BYTES:
-        raise ValueError("tenant data slot exceeds the configured hard quota")
-    return path.stat().st_dev
-
-
-def _atomic_json(path: Path, value: dict) -> None:
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix='.owners-', text=True)
-    try:
-        with os.fdopen(fd, 'w') as file:
-            json.dump(value, file, separators=(',', ':'), sort_keys=True)
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(name, path)
-        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
-
-
-class QuotaSlots:
-    def __init__(self, root, *, capacity=8, verify=_verify_slot):
-        if not 1 <= capacity <= 64:
-            raise ValueError("tenant capacity must be between 1 and 64")
-        if os.name != "posix":
-            raise ValueError("Tenant storage requires Linux filesystem quotas")
+    def __init__(self, root):
         import fcntl
         self.root = Path(root).resolve(strict=True)
-        if verify is _verify_slot:
-            if not self.root.is_mount():
-                raise ValueError('tenant metadata root must be a dedicated mounted filesystem')
-            stat = os.statvfs(self.root)
-            if stat.f_blocks * stat.f_frsize > capacity * METADATA_BYTES_PER_TENANT + 8 * 1024 * 1024:
-                raise ValueError('tenant metadata root exceeds the bounded filesystem capacity')
-        self._lock = open(self.root / '.registry.lock', 'a+b')
+        if not self.root.is_dir():
+            raise ValueError("missing tenant storage root")
+        self.device = self.root.stat().st_dev
+        lock = self.root / ".runtime.lock"
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        self._lock = os.fdopen(fd, "rb")
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self._lock.close()
-            raise ValueError('tenant storage is already in use by another instance') from None
-        self.index = self.root / 'owners.json'
-        self.state_root = self.root / 'state'
-        self.state_root.mkdir(mode=0o700, exist_ok=True)
-        if self.state_root.is_symlink():
-            raise ValueError("tenant state root must not be a symlink")
-        self.slots = {str(i): self.root / 'slots' / str(i) for i in range(capacity)}
-        self.verify = verify
-        devices = [verify(p) for p in self.slots.values()]
-        if len(set(devices)) != len(devices) or (verify is _verify_slot and self.root.stat().st_dev in devices):
-            raise ValueError("tenant data slots must use separate devices")
-        if self.index.is_symlink():
-            raise ValueError("tenant index must not be a symlink")
-        self.owners = json.loads(self.index.read_text()) if self.index.exists() else {}
-        if (not isinstance(self.owners, dict) or len(set(self.owners.values())) != len(self.owners)
-                or any(k not in self.slots or not isinstance(v, str) or len(v) != 64
-                       for k, v in self.owners.items())):
-            raise ValueError("invalid tenant owner index")
-        for slot, path in self.slots.items():
-            if slot not in self.owners and any(x.name != 'lost+found' for x in path.iterdir()):
-                raise ValueError("unassigned tenant slot contains data; operator recovery required")
-
-    def __del__(self):
-        if hasattr(self, "_lock"):
-            self.close()
+            raise ValueError("tenant storage is already in use") from None
 
     def close(self):
-        if not self._lock.closed:
+        if hasattr(self, "_lock") and not self._lock.closed:
             self._lock.close()
 
+    def __del__(self):
+        self.close()
+
     @staticmethod
-    def owner_id(uid: str) -> str:
-        return hashlib.sha256(('metube-tenant-v1:' + uid).encode()).hexdigest()
+    def owner_id(identity: str) -> str:
+        return hashlib.sha256(identity.encode()).hexdigest()
 
-    def for_uid(self, uid: str) -> tuple[str, Path, Path]:
-        return self.for_owner(self.owner_id(uid))
+    def for_identity(self, identity):
+        return self.for_owner(self.owner_id(identity))
 
-    def for_owner(self, owner: str) -> tuple[str, Path, Path]:
-        slot = next((k for k, v in self.owners.items() if v == owner), None)
-        if slot is None:
-            slot = next((k for k in self.slots if k not in self.owners), None)
-            if slot is None:
-                raise web.HTTPServiceUnavailable(reason="Tenant storage capacity reached")
-            if any(x.name != 'lost+found' for x in self.slots[slot].iterdir()) or (self.state_root / slot).exists():
-                raise web.HTTPServiceUnavailable(reason="Tenant storage unavailable")
-            self.verify(self.slots[slot])
-            proposed = dict(self.owners, **{slot: owner})
-            _atomic_json(self.index, proposed)
-            self.owners = proposed
-        data = self.slots[slot]
-        self.verify(data)
-        state = self.state_root / slot
-        for p in (data / 'download', data / 'temp', state):
-            p.mkdir(mode=0o700, exist_ok=True)
-            if p.is_symlink():
-                raise ValueError("tenant storage subdirectory must not be a symlink")
-        return owner, data, state
+    def _base(self, owner):
+        if not isinstance(owner, str) or not re.fullmatch("[0-9a-f]{64}", owner):
+            raise ValueError("invalid tenant owner")
+        return self.root / owner[:2] / owner[2:4] / owner
+
+    def _directory(self, path):
+        path.mkdir(mode=0o700, exist_ok=True)
+        if path.is_symlink() or not path.is_dir() or path.stat().st_dev != self.device:
+            raise ValueError("invalid tenant storage directory")
+
+    def iter_owners(self):
+        def directories(path, width):
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    if re.fullmatch(f"[0-9a-f]{{{width}}}", entry.name) and entry.is_dir(follow_symlinks=False):
+                        yield entry
+        for first in directories(self.root, 2):
+            for second in directories(first.path, 2):
+                for entry in directories(second.path, 64):
+                    if entry.name[:4] == first.name + second.name:
+                        yield entry.name
+
+    def has_background_work(self, owner):
+        base = self._base(owner)
+        state = base / "state"
+        if state.is_symlink():
+            return True
+        if any((state / name).exists() for name in
+               ("queue.json", "pending.json", "completed.json", "subscriptions.json")):
+            return True
+        for path in (base / "download", base / "temp"):
+            if path.is_symlink() or (path.is_dir() and any(path.iterdir())):
+                return True
+        return False
+
+    def for_owner(self, owner):
+        try:
+            if self.root.stat().st_dev != self.device:
+                raise ValueError("tenant storage device changed")
+            base = self._base(owner)
+            for directory in (base.parent.parent, base.parent, base, base / "download", base / "temp", base / "state"):
+                self._directory(directory)
+            return owner, base, base / "state"
+        except (ValueError, OSError):
+            raise web.HTTPServiceUnavailable(reason="Tenant storage unavailable") from None
+
+
+def directory_usage(path):
+    """Logical bytes, including temporary and metadata files. Never follow links."""
+    total = 0
+    count = 0
+    def fail(error):
+        raise error
+    for root, directories, files in os.walk(path, followlinks=False, onerror=fail):
+        for name in (*directories, *files):
+            count += 1
+            if count > 32768:
+                raise ValueError("tenant storage file count exceeds limit")
+            entry = Path(root) / name
+            try:
+                st = entry.lstat()
+            except FileNotFoundError:
+                continue  # worker may atomically replace a state or partial file
+            if stat.S_ISDIR(st.st_mode):
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise ValueError("unsafe tenant storage entry")
+            total += st.st_size
+    return total
+
+
+def available_bytes(path, *, min_free=20 * 1024**3):
+    fs = os.statvfs(path)
+    free = fs.f_bavail * fs.f_frsize
+    floor = max(min_free, fs.f_blocks * fs.f_frsize // 5)
+    return min(QUOTA_BYTES - directory_usage(path), free - floor)
 
 
 def expired(info, *, now=time.time) -> bool:

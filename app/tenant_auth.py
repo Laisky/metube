@@ -2,7 +2,7 @@
 
 No API key or provider session handle is persisted. Browser cookies carry an
 opaque local session token; restarting the service requires another login,
-while the tenant's files remain keyed to the stable authority UID.
+while storage remains keyed to the stable authority credential ID.
 """
 from __future__ import annotations
 
@@ -33,6 +33,13 @@ class Principal:
             raise ValueError("invalid authority credential identifier")
         if not isinstance(self.expires_at, (float, int)) or not 0 < self.expires_at < 1e12:
             raise ValueError("invalid authority expiry")
+
+
+    @property
+    def namespace(self):
+        # Scope API keys by their verified issuer ID and owner; username login
+        # has its own account namespace, never a wildcard over key namespaces.
+        return f"key:{self.uid}:{self.key_id}" if self.key_id is not None else f"account:{self.uid}"
 
 
 class Authority(Protocol):

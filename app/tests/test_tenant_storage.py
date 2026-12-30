@@ -2,45 +2,62 @@ from types import SimpleNamespace
 from pathlib import Path
 import pytest
 from aiohttp import web
-from tenant_storage import QuotaSlots, completed_file, expired, RETENTION_SECONDS
+from tenant_storage import DirectoryStorage, completed_file, expired, RETENTION_SECONDS
 
 
-def root_fixture(tmp_path):
-    root = tmp_path / 'data'
-    for i in range(2):
-        (root / 'slots' / str(i)).mkdir(parents=True)
-    return root
-
-
-def fixture_verify(p):
-    return int(p.name) + 1
-
-
-def test_storage_slots_same_uid_restart_and_capacity(tmp_path):
-    root = root_fixture(tmp_path)
-    storage = QuotaSlots(root, capacity=2, verify=fixture_verify)
-    a = storage.for_uid('canonical-a')
-    b = storage.for_uid('canonical-b')
+def test_hash_shards_restart_no_fixed_capacity(tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    storage = DirectoryStorage(root)
+    a, b = storage.for_identity("key:account-a:key-a1"), storage.for_identity("key:account-a:key-a2")
     assert a != b
-    (a[1] / 'download' / 'file.txt').write_text('a')
-    with pytest.raises(ValueError, match='already in use'):
-        QuotaSlots(root, capacity=2, verify=fixture_verify)
+    assert a[1] == root / a[0][:2] / a[0][2:4] / a[0]
+    (a[1] / "download" / "file.txt").write_text("a")
+    for i in range(128):
+        storage.for_identity(f"synthetic-{i}")
+    assert len(list(storage.iter_owners())) == 130
+    with pytest.raises(ValueError, match="already in use"):
+        DirectoryStorage(root)
     storage.close()
-    restarted = QuotaSlots(root, capacity=2, verify=fixture_verify)
-    assert restarted.for_uid('canonical-a') == a
-    assert restarted.for_uid('canonical-b') == b
+    restarted = DirectoryStorage(root)
+    assert restarted.for_identity("key:account-a:key-a1") == a
+    assert restarted.for_identity("key:account-a:key-a2") == b
+    assert (a[1] / "download" / "file.txt").read_text() == "a"
+    restarted.close()
+
+
+def test_symlink_and_cross_shard_are_rejected(tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    storage = DirectoryStorage(root)
+    owner, data, _ = storage.for_identity("a")
+    (data/"temp").rmdir()
+    (data/"temp").symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises(web.HTTPServiceUnavailable):
-        restarted.for_uid('canonical-c')
+        storage.for_owner(owner)
+    storage.close()
 
 
-def test_never_use_unmounted_quota_or_unknown_contents(tmp_path):
-    root = root_fixture(tmp_path)
-    with pytest.raises(ValueError, match='dedicated'):
-        QuotaSlots(root, capacity=2)
-    (root / 'slots' / '1' / 'legacy.txt').write_text('preserve')
-    with pytest.raises(ValueError, match='operator recovery'):
-        QuotaSlots(root, capacity=2, verify=fixture_verify)
-    assert (root / 'slots' / '1' / 'legacy.txt').read_text() == 'preserve'
+def test_usage_counts_temp_download_state_and_rejects_unsafe_link(tmp_path):
+    import os
+    from tenant_storage import directory_usage, QUOTA_BYTES, available_bytes
+    from unittest.mock import patch
+    root = tmp_path / "data"
+    root.mkdir()
+    storage = DirectoryStorage(root)
+    _, data, _ = storage.for_identity("a")
+    (data/"download"/"a").write_bytes(b"abc")
+    (data/"temp"/"b").write_bytes(b"12345")
+    (data/"state"/"c").write_bytes(b"xy")
+    assert directory_usage(data) == 10
+    with patch("tenant_storage.os.statvfs", return_value=SimpleNamespace(f_bavail=100*1024**3, f_blocks=200*1024**3, f_frsize=1)):
+        assert available_bytes(data) == QUOTA_BYTES-10
+    with patch("tenant_storage.os.statvfs", return_value=SimpleNamespace(f_bavail=1, f_blocks=200*1024**3, f_frsize=1)):
+        assert available_bytes(data) < 0
+    (data/"temp"/"link").symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="unsafe"):
+        directory_usage(data)
+    storage.close()
 
 
 def test_completed_file_boundary_and_expiry(tmp_path):

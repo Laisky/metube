@@ -3261,7 +3261,9 @@ async def test_tenant_admission_is_bounded_and_zero_cost_with_distinct_job_stora
         return {'_type':'video', 'id':'same-title', 'title':'Synthetic media', 'url':url, 'webpage_url':url}
     urls = ['https://example.com/watch?v=fixture1', 'https://example.com/watch?v=fixture2']
     try:
-        with patch.object(DownloadQueue, '_DownloadQueue__extract_info', synthetic_extract):
+        # The host running this synthetic queue test may already be below the
+        # production free-space floor; use a known healthy filesystem snapshot.
+        with patch('tenant_storage.available_bytes', return_value=256*1024**2), patch.object(DownloadQueue, '_DownloadQueue__extract_info', synthetic_extract):
             results = await asyncio.gather(*(dq.add(url, DownloadOptions(auto_start=False)) for url in urls))
         assert sorted(result['status'] for result in results) == ['error','ok']
         key, entry = list(dq.pending.items())[0]

@@ -21,13 +21,15 @@ class FakeAuthority:
 
 
 @pytest.mark.asyncio
-async def test_keys_share_account_but_other_accounts_isolated():
+async def test_distinct_keys_of_same_account_have_distinct_namespaces():
     authority = FakeAuthority()
     sessions = Sessions(authority, clock=lambda: 1)
     a1, p1 = await sessions.accept_handle('handle-a1')
     a2, p2 = await sessions.accept_handle('handle-a2')
     b, p3 = await sessions.accept_handle('handle-b')
     assert p1.uid == p2.uid != p3.uid
+    assert len({p1.namespace, p2.namespace, p3.namespace}) == 3
+    assert Principal(p1.uid, None, 10000).namespace != p1.namespace
     assert a1 != a2 != b
     assert await sessions.authenticate(a1) == p1
     assert await sessions.authenticate(a2) == p2

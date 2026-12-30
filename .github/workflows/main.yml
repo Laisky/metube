@@ -75,15 +75,8 @@ jobs:
           tags: metube-test:amd64
       - name: Test synthetic media (legacy mode)
         run: .github/scripts/test-image.sh metube-test:amd64 linux/amd64
-      - name: Test kernel-enforced tenant quota with synthetic concurrent writers
-        run: |
-          docker run --rm --network none --pids-limit 64 --memory 768m --cpus 2 \
-            --user 1000:1000 \
-            --tmpfs /tenant:rw,nosuid,nodev,noexec,size=75497472,uid=1000,gid=1000,mode=0700 \
-            --tmpfs /tenant/slots/0:rw,nosuid,nodev,noexec,size=268435456,uid=1000,gid=1000,mode=0700 \
-            --tmpfs /tenant/slots/1:rw,nosuid,nodev,noexec,size=268435456,uid=1000,gid=1000,mode=0700 \
-            -e PYTHONPATH=/app/app --entrypoint python3 metube-test:amd64 \
-            /app/app/tests/native_tenant_quota.py /tenant
+      - name: Test unprivileged tenant directories
+        run: docker run --rm --user 1000:1000 --network none --cap-drop ALL --security-opt no-new-privileges --entrypoint python3 -e PYTHONPATH=/app/app metube-test:amd64 /app/app/tests/native_tenant_directory.py
 
   publish-fork:
     # An explicit release dispatch on the reviewed fork master only. PRs and
@@ -118,6 +111,8 @@ jobs:
           tags: metube-release:amd64
       - name: Test exact release amd64 image
         run: .github/scripts/test-image.sh metube-release:amd64 linux/amd64
+      - name: Test exact release amd64 tenant directories
+        run: docker run --rm --platform linux/amd64 --user 1000:1000 --network none --cap-drop ALL --security-opt no-new-privileges --entrypoint python3 -e PYTHONPATH=/app/app metube-release:amd64 /app/app/tests/native_tenant_directory.py
       - name: Build exact release arm64 image
         uses: docker/build-push-action@v7
         with:
@@ -129,6 +124,8 @@ jobs:
           tags: metube-release:arm64
       - name: Test exact release arm64 image
         run: .github/scripts/test-image.sh metube-release:arm64 linux/arm64
+      - name: Test exact release arm64 tenant directories
+        run: docker run --rm --platform linux/arm64 --user 1000:1000 --network none --cap-drop ALL --security-opt no-new-privileges --entrypoint python3 -e PYTHONPATH=/app/app metube-release:arm64 /app/app/tests/native_tenant_directory.py
       - name: Publish tested platform images and manifest
         env:
           VERSION: ${{ steps.version.outputs.version }}
