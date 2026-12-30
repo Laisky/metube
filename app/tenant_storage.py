@@ -1,11 +1,11 @@
-"""Bounded durable tenant storage. Only verified authority UIDs allocate slots."""
+"""Bounded durable project-quota tenant storage for verified authority identities."""
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
-import tempfile
+import socket
+import struct
 import time
 from pathlib import Path
 
@@ -13,116 +13,123 @@ from aiohttp import web
 
 QUOTA_BYTES = 256 * 1024 * 1024
 RETENTION_SECONDS = 7 * 24 * 3600
-METADATA_BYTES_PER_TENANT = 32 * 1024 * 1024
+class ProjectQuotaStorage:
+    """Dynamic bounded-pool tenant storage; no configured user/slot count.
 
-
-def _verify_slot(path: Path) -> int:
-    # The application never provisions privileged mounts. Operator allocates
-    # dedicated persistent filesystems outside the service, with no more than
-    # 256 MiB available to media and temp data combined. Do not silently use
-    # a plain directory if a mount vanished after a host reboot.
-    if not path.is_mount() or path.is_symlink():
-        raise ValueError("tenant data slot is not a dedicated mounted filesystem")
-    stat = os.statvfs(path)
-    if stat.f_blocks * stat.f_frsize > QUOTA_BYTES:
-        raise ValueError("tenant data slot exceeds the configured hard quota")
-    return path.stat().st_dev
-
-
-def _atomic_json(path: Path, value: dict) -> None:
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix='.owners-', text=True)
-    try:
-        with os.fdopen(fd, 'w') as file:
-            json.dump(value, file, separators=(',', ':'), sort_keys=True)
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(name, path)
-        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
-
-
-class QuotaSlots:
-    def __init__(self, root, *, capacity=8, verify=_verify_slot):
-        if not 1 <= capacity <= 64:
-            raise ValueError("tenant capacity must be between 1 and 64")
-        if os.name != "posix":
-            raise ValueError("Tenant storage requires Linux filesystem quotas")
+    The local privileged allocator owns only project IDs and quota assignment.
+    This unprivileged application owns the authenticated UID-to-owner mapping.
+    It refuses an absent mount or allocator; it never substitutes a directory.
+    """
+    def __init__(self, root, *, allocator_socket, verify_mount=True, project_check=None):
         import fcntl
         self.root = Path(root).resolve(strict=True)
-        if verify is _verify_slot:
-            if not self.root.is_mount():
-                raise ValueError('tenant metadata root must be a dedicated mounted filesystem')
-            stat = os.statvfs(self.root)
-            if stat.f_blocks * stat.f_frsize > capacity * METADATA_BYTES_PER_TENANT + 8 * 1024 * 1024:
-                raise ValueError('tenant metadata root exceeds the bounded filesystem capacity')
-        self._lock = open(self.root / '.registry.lock', 'a+b')
+        self.allocator_socket = Path(allocator_socket)
+        self._verify_mount_enabled = verify_mount
+        self._project_check = project_check or self._read_project
+        self.owner_root = self.root / "owners"
+        if verify_mount and not self.root.is_mount():
+            raise ValueError("dedicated tenant project-quota pool is not mounted")
+        if self.owner_root.is_symlink() or not self.owner_root.is_dir():
+            raise ValueError("missing dedicated tenant owner directory")
+        self.device = self.root.stat().st_dev
+        lock = self.root / ".runtime.lock"
+        if lock.is_symlink() or not lock.is_file():
+            raise ValueError("missing allocator runtime lock")
+        self._lock = lock.open("rb")
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+            if self._request(b"PING\n") != b"OK\n":
+                raise ValueError("tenant quota allocator is unavailable")
+        except (OSError, ValueError):
             self._lock.close()
-            raise ValueError('tenant storage is already in use by another instance') from None
-        self.index = self.root / 'owners.json'
-        self.state_root = self.root / 'state'
-        self.state_root.mkdir(mode=0o700, exist_ok=True)
-        if self.state_root.is_symlink():
-            raise ValueError("tenant state root must not be a symlink")
-        self.slots = {str(i): self.root / 'slots' / str(i) for i in range(capacity)}
-        self.verify = verify
-        devices = [verify(p) for p in self.slots.values()]
-        if len(set(devices)) != len(devices) or (verify is _verify_slot and self.root.stat().st_dev in devices):
-            raise ValueError("tenant data slots must use separate devices")
-        if self.index.is_symlink():
-            raise ValueError("tenant index must not be a symlink")
-        self.owners = json.loads(self.index.read_text()) if self.index.exists() else {}
-        if (not isinstance(self.owners, dict) or len(set(self.owners.values())) != len(self.owners)
-                or any(k not in self.slots or not isinstance(v, str) or len(v) != 64
-                       for k, v in self.owners.items())):
-            raise ValueError("invalid tenant owner index")
-        for slot, path in self.slots.items():
-            if slot not in self.owners and any(x.name != 'lost+found' for x in path.iterdir()):
-                raise ValueError("unassigned tenant slot contains data; operator recovery required")
+            raise ValueError("tenant quota allocator unavailable or storage already in use") from None
 
-    def __del__(self):
-        if hasattr(self, "_lock"):
-            self.close()
+    def _request(self, request):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(3)
+            client.connect(str(self.allocator_socket))
+            client.sendall(request)
+            with client.makefile("rb") as response:
+                return response.readline(64)
+
+    @staticmethod
+    def _read_project(path):
+        import fcntl
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            data = bytearray(28)
+            fcntl.ioctl(fd, 0x801c581f, data, True)
+            flags, _, _, project, _, _ = struct.unpack("=IIIII8s", data)
+            if not flags & 0x200:
+                raise ValueError("project quota inheritance absent")
+            return project
+        finally:
+            os.close(fd)
 
     def close(self):
-        if not self._lock.closed:
+        if hasattr(self, "_lock") and not self._lock.closed:
             self._lock.close()
+
+    def __del__(self):
+        self.close()
 
     @staticmethod
     def owner_id(uid: str) -> str:
-        return hashlib.sha256(('metube-tenant-v1:' + uid).encode()).hexdigest()
+        return hashlib.sha256(("metube-tenant-v1:" + uid).encode()).hexdigest()
 
-    def for_uid(self, uid: str) -> tuple[str, Path, Path]:
+    def for_uid(self, uid):
         return self.for_owner(self.owner_id(uid))
 
-    def for_owner(self, owner: str) -> tuple[str, Path, Path]:
-        slot = next((k for k, v in self.owners.items() if v == owner), None)
-        if slot is None:
-            slot = next((k for k in self.slots if k not in self.owners), None)
-            if slot is None:
-                raise web.HTTPServiceUnavailable(reason="Tenant storage capacity reached")
-            if any(x.name != 'lost+found' for x in self.slots[slot].iterdir()) or (self.state_root / slot).exists():
-                raise web.HTTPServiceUnavailable(reason="Tenant storage unavailable")
-            self.verify(self.slots[slot])
-            proposed = dict(self.owners, **{slot: owner})
-            _atomic_json(self.index, proposed)
-            self.owners = proposed
-        data = self.slots[slot]
-        self.verify(data)
-        state = self.state_root / slot
-        for p in (data / 'download', data / 'temp', state):
-            p.mkdir(mode=0o700, exist_ok=True)
-            if p.is_symlink():
-                raise ValueError("tenant storage subdirectory must not be a symlink")
-        return owner, data, state
+    def iter_owners(self):
+        with os.scandir(self.owner_root) as entries:
+            for entry in entries:
+                if re.fullmatch("[0-9a-f]{64}", entry.name) and entry.is_dir(follow_symlinks=False):
+                    yield entry.name
+
+    def has_background_work(self, owner):
+        # Empty registrations consume neither permanent workers nor periodic
+        # quota-helper round trips. Only persisted queue/subscriptions/media
+        # need a cold context; any unsafe path is sent through normal validation.
+        base = self.owner_root / owner
+        state = base / "state"
+        if state.is_symlink():
+            return True
+        if any((state / name).exists() for name in
+               ("queue.json", "pending.json", "completed.json", "subscriptions.json")):
+            return True
+        for path in (base / "download", base / "temp"):
+            if path.is_symlink():
+                return True
+            if path.is_dir() and any(path.iterdir()):
+                return True
+        return False
+
+    def for_owner(self, owner):
+        if not isinstance(owner, str) or not re.fullmatch("[0-9a-f]{64}", owner):
+            raise ValueError("invalid tenant owner")
+        try:
+            if self.root.stat().st_dev != self.device or (self._verify_mount_enabled and not self.root.is_mount()):
+                raise ValueError("tenant quota mount changed")
+            response = self._request(b"ALLOC " + owner.encode("ascii") + b"\n")
+            match = re.fullmatch(rb"OK ([0-9]{1,10})\n", response)
+            if not match:
+                raise ValueError("tenant quota allocation unavailable")
+            project = int(match.group(1))
+            if not 0 < project <= 0x7fffffff:
+                raise ValueError("invalid tenant project")
+            base = self.owner_root / owner
+            if base.is_symlink() or not base.is_dir() or base.stat().st_dev != self.device:
+                raise ValueError("invalid tenant storage directory")
+            if self._project_check(base) != project:
+                raise ValueError("tenant project identity mismatch")
+            state = base / "state"
+            for child in (base / "download", base / "temp", state):
+                child.mkdir(mode=0o700, exist_ok=True)
+                if child.is_symlink() or child.stat().st_dev != self.device or self._project_check(child) != project:
+                    raise ValueError("tenant directory not project confined")
+            return owner, base, state
+        except (ValueError, OSError):
+            raise web.HTTPServiceUnavailable(reason="Tenant quota storage unavailable") from None
 
 
 def expired(info, *, now=time.time) -> bool:

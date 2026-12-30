@@ -75,15 +75,8 @@ jobs:
           tags: metube-test:amd64
       - name: Test synthetic media (legacy mode)
         run: .github/scripts/test-image.sh metube-test:amd64 linux/amd64
-      - name: Test kernel-enforced tenant quota with synthetic concurrent writers
-        run: |
-          docker run --rm --network none --pids-limit 64 --memory 768m --cpus 2 \
-            --user 1000:1000 \
-            --tmpfs /tenant:rw,nosuid,nodev,noexec,size=75497472,uid=1000,gid=1000,mode=0700 \
-            --tmpfs /tenant/slots/0:rw,nosuid,nodev,noexec,size=268435456,uid=1000,gid=1000,mode=0700 \
-            --tmpfs /tenant/slots/1:rw,nosuid,nodev,noexec,size=268435456,uid=1000,gid=1000,mode=0700 \
-            -e PYTHONPATH=/app/app --entrypoint python3 metube-test:amd64 \
-            /app/app/tests/native_tenant_quota.py /tenant
+      - name: Test native dynamic per-tenant project quotas
+        run: ops/test-project-quota.sh metube-test:amd64
 
   publish-fork:
     # An explicit release dispatch on the reviewed fork master only. PRs and

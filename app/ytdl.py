@@ -1750,8 +1750,10 @@ class DownloadQueue:
     async def initialize(self):
         log.info("Initializing DownloadQueue")
         self._start_live_monitor()
-        bg_tasks.create_task(self.__import_queue(), name="import_queue")
-        bg_tasks.create_task(self.__import_pending(), name="import_pending")
+        return (
+            bg_tasks.create_task(self.__import_queue(), name="import_queue"),
+            bg_tasks.create_task(self.__import_pending(), name="import_pending"),
+        )
 
     def _start_live_monitor(self) -> None:
         if self._live_monitor_task is not None and not self._live_monitor_task.done():

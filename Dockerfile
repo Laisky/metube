@@ -89,6 +89,9 @@ RUN BGUTIL_TAG="$(curl -fLsS -o /dev/null -w '%{url_effective}' https://github.c
     rm /tmp/bgutil-ytdlp-pot-provider-rs.zip
 
 COPY app ./app
+# Ship the exact source-reviewed host allocator with the immutable release.
+# It is extracted by an operator; the unprivileged app never runs it.
+COPY ops/quota_allocator.py ./ops/quota_allocator.py
 # /app stays root's (see docker-entrypoint.sh), so the user MeTube runs as can
 # no longer save the compiled modules at first start: compile them here.
 RUN python3 -m compileall -q -x '/tests/' app

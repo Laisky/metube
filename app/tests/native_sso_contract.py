@@ -10,7 +10,7 @@ from urllib.parse import parse_qs,urlsplit
 from aiohttp import ClientSession,ClientTimeout,web
 from tenant_sso import LaiskySSO
 from tenant_auth import Sessions
-from tenant_storage import QuotaSlots
+from project_quota_fixture import FakeAllocator
 
 parser=argparse.ArgumentParser()
 parser.add_argument('fixture', type=Path)
@@ -81,11 +81,11 @@ async def main():
         print('actual provider: username code and key code converge on same canonical UID PASS')
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp)
-        for i in range(2): (root/'slots'/str(i)).mkdir(parents=True)
-        storage=QuotaSlots(root,capacity=2,verify=lambda p:int(p.name)+1)
-        assert storage.for_uid(p1.uid)==storage.for_uid(p2.uid)==storage.for_uid(pu.uid)
-        assert storage.for_uid(pb.uid)!=storage.for_uid(p1.uid)
-        storage.close()
+        with FakeAllocator(root) as allocator:
+            storage=allocator.storage()
+            assert storage.for_uid(p1.uid)==storage.for_uid(p2.uid)==storage.for_uid(pu.uid)
+            assert storage.for_uid(pb.uid)!=storage.for_uid(p1.uid)
+            storage.close()
     before=provider._credentials[h1].refresh
     provider._credentials[h1].expires=time.time()+1 # exercise real refresh without waiting five minutes
     assert (await sessions.authenticate(s1)).uid==p1.uid

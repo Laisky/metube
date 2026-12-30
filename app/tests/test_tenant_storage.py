@@ -2,45 +2,44 @@ from types import SimpleNamespace
 from pathlib import Path
 import pytest
 from aiohttp import web
-from tenant_storage import QuotaSlots, completed_file, expired, RETENTION_SECONDS
+from tenant_storage import ProjectQuotaStorage, completed_file, expired, RETENTION_SECONDS
+from project_quota_fixture import FakeAllocator
 
 
-def root_fixture(tmp_path):
-    root = tmp_path / 'data'
-    for i in range(2):
-        (root / 'slots' / str(i)).mkdir(parents=True)
-    return root
+def test_dynamic_storage_same_uid_restart_no_fixed_capacity(tmp_path):
+    root = tmp_path / "data"
+    with FakeAllocator(root) as allocator:
+        storage = allocator.storage()
+        a, b = storage.for_uid("canonical-a"), storage.for_uid("canonical-b")
+        assert a != b
+        (a[1] / "download" / "file.txt").write_text("a")
+        for i in range(128):
+            storage.for_uid(f"synthetic-{i}")
+        assert len(list(storage.iter_owners())) == 130
+        with pytest.raises(ValueError, match="already in use"):
+            allocator.storage()
+        storage.close()
+        restarted = allocator.storage()
+        assert restarted.for_uid("canonical-a") == a
+        assert restarted.for_uid("canonical-b") == b
+        assert (a[1] / "download" / "file.txt").read_text() == "a"
+        restarted.close()
 
 
-def fixture_verify(p):
-    return int(p.name) + 1
-
-
-def test_storage_slots_same_uid_restart_and_capacity(tmp_path):
-    root = root_fixture(tmp_path)
-    storage = QuotaSlots(root, capacity=2, verify=fixture_verify)
-    a = storage.for_uid('canonical-a')
-    b = storage.for_uid('canonical-b')
-    assert a != b
-    (a[1] / 'download' / 'file.txt').write_text('a')
-    with pytest.raises(ValueError, match='already in use'):
-        QuotaSlots(root, capacity=2, verify=fixture_verify)
-    storage.close()
-    restarted = QuotaSlots(root, capacity=2, verify=fixture_verify)
-    assert restarted.for_uid('canonical-a') == a
-    assert restarted.for_uid('canonical-b') == b
-    with pytest.raises(web.HTTPServiceUnavailable):
-        restarted.for_uid('canonical-c')
-
-
-def test_never_use_unmounted_quota_or_unknown_contents(tmp_path):
-    root = root_fixture(tmp_path)
-    with pytest.raises(ValueError, match='dedicated'):
-        QuotaSlots(root, capacity=2)
-    (root / 'slots' / '1' / 'legacy.txt').write_text('preserve')
-    with pytest.raises(ValueError, match='operator recovery'):
-        QuotaSlots(root, capacity=2, verify=fixture_verify)
-    assert (root / 'slots' / '1' / 'legacy.txt').read_text() == 'preserve'
+def test_never_use_unmounted_quota_or_missing_allocator(tmp_path):
+    root = tmp_path / "data"
+    with FakeAllocator(root) as allocator:
+        with pytest.raises(ValueError, match="dedicated"):
+            ProjectQuotaStorage(root, allocator_socket=allocator.socket)
+        with pytest.raises(ValueError, match="allocator"):
+            ProjectQuotaStorage(root, allocator_socket=tmp_path/"missing.sock", verify_mount=False)
+        storage = allocator.storage()
+        owner, data, _ = storage.for_uid("a")
+        (data/"temp").rmdir()
+        (data/"temp").symlink_to(tmp_path, target_is_directory=True)
+        with pytest.raises(web.HTTPServiceUnavailable):
+            storage.for_owner(owner)
+        storage.close()
 
 
 def test_completed_file_boundary_and_expiry(tmp_path):

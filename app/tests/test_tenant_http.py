@@ -13,7 +13,8 @@ from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
 
 from tenant_auth import COOKIE, Principal, Sessions
-from tenant_storage import QuotaSlots, RETENTION_SECONDS
+from tenant_storage import RETENTION_SECONDS
+from project_quota_fixture import FakeAllocator
 from ytdl import Download, DownloadInfo
 
 
@@ -42,19 +43,18 @@ def info(name, filename, age=0):
 
 
 @pytest.mark.asyncio
-async def test_tenant_http_isolation_same_uid_switch_and_expiry(tmp_path, monkeypatch):
+async def test_tenant_http_isolation_same_uid_switch_and_expiry(tmp_path, monkeypatch, request):
     root = tmp_path / 'tenants'
-    for i in range(2):
-        (root / 'slots' / str(i)).mkdir(parents=True)
+    allocator = FakeAllocator(root)
+    request.addfinalizer(allocator.close)
     from Cryptodome.PublicKey import ECC
     pin = tmp_path / 'ordinary.pem'
     pin.write_text(ECC.generate(curve='Ed25519').public_key().export_key(format='PEM'))
     monkeypatch.setenv('TENANT_SSO_PUBLIC_KEY_FILE', str(pin))
     monkeypatch.setenv('TENANT_ROOT', str(root))
-    monkeypatch.setenv('TENANT_CAPACITY', '2')
+    monkeypatch.setenv('TENANT_QUOTA_SOCKET', str(allocator.socket))
     import tenant_storage
-    verify = lambda path: int(path.name) + 1  # mount checks tested separately; only synthetic fixture
-    monkeypatch.setattr(tenant_storage, 'QuotaSlots', lambda root, capacity: QuotaSlots(root, capacity=capacity, verify=verify))
+    monkeypatch.setattr(tenant_storage, 'ProjectQuotaStorage', lambda root, allocator_socket: allocator.storage())
     spec = importlib.util.spec_from_file_location('tenant_main_test', Path(__file__).resolve().parents[1] / 'main.py')
     main = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = main
@@ -75,21 +75,20 @@ async def test_tenant_http_isolation_same_uid_switch_and_expiry(tmp_path, monkey
         return h
 
     async with TestClient(TestServer(main.app)) as client:
-        ta = await main.tenant_runtime.by_uid('account-a')
-        tb = await main.tenant_runtime.by_uid('account-b')
-        assert ta is not tb
-        for tenant, name, data in [(ta, 'a', 'synthetic-A'), (tb, 'b', 'synthetic-B')]:
-            d = info(name, 'same.txt')
-            job = Path(tenant.config.DOWNLOAD_DIR) / '.jobs' / d.job_id
-            job.mkdir(parents=True)
-            (job / 'same.txt').write_text(data)
-            (job / 'active.txt').write_text('partial')
-            await tenant.queue.done.put(Download.record(d))
-        old = info('old', 'old.txt', RETENTION_SECONDS+1)
-        old_dir = Path(ta.config.DOWNLOAD_DIR) / '.jobs' / old.job_id
-        old_dir.mkdir(parents=True)
-        (old_dir / 'old.txt').write_text('expired')
-        await ta.queue.done.put(Download.record(old))
+        async with main.tenant_runtime.lease_uid('account-a') as ta, main.tenant_runtime.lease_uid('account-b') as tb:
+            assert ta is not tb
+            for tenant, name, data in [(ta, 'a', 'synthetic-A'), (tb, 'b', 'synthetic-B')]:
+                d = info(name, 'same.txt')
+                job = Path(tenant.config.DOWNLOAD_DIR) / '.jobs' / d.job_id
+                job.mkdir(parents=True)
+                (job / 'same.txt').write_text(data)
+                (job / 'active.txt').write_text('partial')
+                await tenant.queue.done.put(Download.record(d))
+            old = info('old', 'old.txt', RETENTION_SECONDS+1)
+            old_dir = Path(ta.config.DOWNLOAD_DIR) / '.jobs' / old.job_id
+            old_dir.mkdir(parents=True)
+            (old_dir / 'old.txt').write_text('expired')
+            await ta.queue.done.put(Download.record(old))
         assert (await client.get('/history')).status == 401
         assert (await client.get('/download/' + 'a'*32 + '/same.txt')).status == 401
         for token, text, job_id in [(a1, 'synthetic-A','a'*32), (a2, 'synthetic-A','a'*32), (b, 'synthetic-B','b'*32)]:
@@ -149,4 +148,36 @@ async def test_tenant_http_isolation_same_uid_switch_and_expiry(tmp_path, monkey
         fake.principals.pop('a1')
         assert (await client.get('/history', headers=headers(a1))).status == 401
         assert (await client.get('/history', headers=headers(a2))).status == 200
+        # A registration is not a permanent queue or worker allocation.
+        from contextlib import AsyncExitStack
+        from aiohttp import web
+        runtime = main.tenant_runtime
+        runtime.max_active_contexts = 4
+        initial_contexts = len(runtime.tenants)
+        for i in range(128):
+            await runtime.ensure_uid(f"many-tenant-{i}")
+        assert len(runtime.tenants) == initial_contexts
+        assert len(list(runtime.storage.iter_owners())) >= 130
+        async with runtime.lease_uid("account-b") as pinned:
+            for i in range(24):
+                async with runtime.lease_uid(f"many-tenant-{i}") as loaded:
+                    await asyncio.gather(*loaded.restoring)
+                    assert len(runtime.tenants) <= 4
+                    assert runtime.tenants[pinned.owner] is pinned
+                    if i == 0:
+                        (Path(loaded.config.DOWNLOAD_DIR)/"retained").write_text("same owner")
+            async with runtime.lease_uid("many-tenant-0") as reloaded:
+                assert (Path(reloaded.config.DOWNLOAD_DIR)/"retained").read_text() == "same owner"
+        # All workers busy does not prevent new registration; after a lease is
+        # released the newly registered owner can acquire an active context.
+        async with AsyncExitStack() as stack:
+            for i in range(4):
+                loaded = await stack.enter_async_context(runtime.lease_uid(f"busy-{i}"))
+                await asyncio.gather(*loaded.restoring)
+            await runtime.ensure_uid("registered-while-busy")
+            with pytest.raises(web.HTTPServiceUnavailable, match="workers busy"):
+                async with runtime.lease_uid("registered-while-busy"):
+                    pass
+        async with runtime.lease_uid("registered-while-busy") as loaded:
+            assert loaded.owner == runtime.storage.owner_id("registered-while-busy")
     sys.modules.pop(spec.name, None)
