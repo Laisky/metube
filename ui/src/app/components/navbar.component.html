@@ -49,6 +49,14 @@
     </div>
     -->
     <div class="navbar-nav ms-auto">
+      @if (authenticatedTenants) {
+        <a class="nav-link" href="auth/login">Sign in again</a>
+        @if (scopedKeys) {
+          <a class="nav-link" href="auth/login?key_login=1">Switch API key</a>
+        }
+        <button type="button" class="btn btn-link nav-link" (click)="signOut()">Sign out</button>
+        @if (signOutFailed) { <span class="text-danger" role="alert">Sign-out failed. Try again.</span> }
+      }
       <div class="nav-item dropdown" ngbDropdown placement="bottom-end">
         <button class="btn btn-link nav-link py-2 px-0 px-sm-2 dropdown-toggle d-flex align-items-center"
           id="theme-select"

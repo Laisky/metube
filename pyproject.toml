@@ -6,6 +6,7 @@ requires-python = ">=3.13"
 dependencies = [
     "aiohttp",
     "python-socketio>=5.0,<6.0",
+    "pycryptodomex", # Direct Ed25519 verification of pinned SSO issuers.
     # mutagen and curl-cffi come with the default and curl-cffi extras.
     "yt-dlp[default,curl-cffi,deno]",
     "watchfiles",

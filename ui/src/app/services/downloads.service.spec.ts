@@ -69,6 +69,19 @@ describe('DownloadsService', () => {
     httpMock = TestBed.inject(HttpTestingController);
   });
 
+  it('clears private maps on a tenant socket disconnect, without changing legacy behavior', () => {
+    const row = { url: 'https://example.invalid/synthetic', title: 'Synthetic' } as Download;
+    service.queue.set(row.url,row);
+    service.done.set(row.url,row);
+    socket.emit('disconnect','transport close');
+    expect(service.done.size).toBe(1);
+    socket.emit('configuration',JSON.stringify({AUTHENTICATED_TENANTS:true}));
+    socket.emit('disconnect','transport close');
+    expect(service.done.size).toBe(0);
+    expect(service.queue.size).toBe(0);
+    expect(service.loading).toBe(true);
+  });
+
   it('add() posts snake_case fields matching backend', () => {
     service.add(basePayload()).subscribe();
     const req = httpMock.expectOne('add');

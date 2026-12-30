@@ -10,6 +10,8 @@ permissions:
 
 jobs:
   update-yt-dlp :
+    # The personal fork follows reviewed dependency updates; never reuse upstream PAT credentials.
+    if: github.repository == 'alexta69/metube'
     runs-on: ubuntu-latest
     steps:
       -

@@ -78,10 +78,11 @@ def read_legacy_shelf(path: str) -> Optional[list[tuple[Any, Any]]]:
 
 
 class AtomicJsonStore:
-    def __init__(self, path: str, *, kind: str, schema_version: int = STATE_SCHEMA_VERSION):
+    def __init__(self, path: str, *, kind: str, schema_version: int = STATE_SCHEMA_VERSION, max_bytes: int | None = None):
         self.path = path
         self.kind = kind
         self.schema_version = schema_version
+        self.max_bytes = max_bytes
         self._direct_write_fallback_warned = False
 
     def _ensure_parent(self) -> None:
@@ -100,6 +101,8 @@ class AtomicJsonStore:
     def load(self) -> Optional[dict[str, Any]]:
         if not os.path.exists(self.path):
             return None
+        if self.max_bytes is not None and os.path.getsize(self.path) > self.max_bytes:
+            raise ValueError("Persistent state exceeds its size limit")
         try:
             with open(self.path, encoding="utf-8") as f:
                 payload = json.load(f)
@@ -126,7 +129,7 @@ class AtomicJsonStore:
             self._direct_write(payload)
 
     def _atomic_write(self, payload: dict[str, Any]) -> None:
-        text = self._serialize(payload)
+        text = self._bounded_serialize(payload)
         parent = os.path.dirname(self.path) or "."
         fd, tmp_path = tempfile.mkstemp(
             prefix=f".{os.path.basename(self.path)}.",
@@ -152,7 +155,7 @@ class AtomicJsonStore:
         # Serialize before truncating so a serialization failure never destroys
         # the existing state file (the atomic path gets this for free via its
         # temp file).
-        text = self._serialize(payload)
+        text = self._bounded_serialize(payload)
         # Create with 0o600 so the fallback keeps the owner-only permissions the
         # atomic path gets from mkstemp; state files can contain URLs and
         # per-download option overrides that must not leak on shared mounts.
@@ -184,6 +187,12 @@ class AtomicJsonStore:
         except OSError as exc:
             if exc.errno not in _ATOMIC_UNSUPPORTED_ERRNOS:
                 raise
+
+    def _bounded_serialize(self, payload):
+        text = self._serialize(payload)
+        if self.max_bytes is not None and len(text.encode('utf-8')) > self.max_bytes:
+            raise ValueError('Persistent state exceeds its size limit')
+        return text
 
     @staticmethod
     def _serialize(payload: dict[str, Any]) -> str:

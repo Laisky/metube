@@ -7,7 +7,7 @@ export const appConfig: ApplicationConfig = {
     provideBrowserGlobalErrorListeners(),
     provideZoneChangeDetection({ eventCoalescing: true }),
     provideServiceWorker('custom-service-worker.js', {
-            enabled: !isDevMode(),
+            enabled: !isDevMode() && !document.querySelector('meta[name="metube-tenant-mode"]'),
             // Register the ServiceWorker as soon as the application is stable
             // or after 30 seconds (whichever comes first).
             registrationStrategy: 'registerWhenStable:30000'

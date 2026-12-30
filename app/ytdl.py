@@ -14,6 +14,8 @@ import logging
 import math
 import re
 import signal
+import secrets
+import shutil
 import sys
 import types
 from typing import Any, Optional
@@ -621,6 +623,8 @@ class DownloadQueueNotifier:
 # written before the field existed, and the progress fields a compact record
 # leaves out. Adding a field to DownloadInfo means adding its default here.
 _DOWNLOAD_INFO_DEFAULTS: dict[str, Any] = {
+    "job_id": None,
+    "price_usd": None,
     "codec": "auto",
     "folder": "",
     "custom_name_prefix": "",
@@ -836,6 +840,8 @@ _PERSISTED_DOWNLOAD_FIELDS = (
     "live_release_timestamp",
     "status",
     "timestamp",
+    "job_id",
+    "price_usd",
     "error",
     "msg",
     "filename",
@@ -1413,14 +1419,14 @@ class Download:
             await self.notifier.updated(self.info)
 
 class PersistentQueue:
-    def __init__(self, name, path):
+    def __init__(self, name, path, *, max_state_bytes=None):
         self.identifier = name
         pdir = os.path.dirname(path)
         if pdir and not os.path.isdir(pdir):
             os.makedirs(pdir, exist_ok=True)
         self.legacy_path = path
         self.path = f"{path}.json"
-        self.store = AtomicJsonStore(self.path, kind=f"persistent_queue:{name}")
+        self.store = AtomicJsonStore(self.path, kind=f"persistent_queue:{name}", max_bytes=max_state_bytes)
         self.dict = OrderedDict()
         # A state write fsyncs twice (the file and its directory). On a slow or
         # contended filesystem that is seconds, and running it inline in an
@@ -1667,14 +1673,19 @@ class PersistentQueue:
                 log.exception("PersistentQueue:%s could not save its state", self.identifier)
 
 class DownloadQueue:
-    def __init__(self, config, notifier):
+    def __init__(self, config, notifier, *, tenant_global_semaphore=None, tenant_job_limit=None, tenant_usage_audit=None):
         self.config = config
         self.notifier = notifier
-        self.queue = PersistentQueue("queue", self.config.STATE_DIR + '/queue')
-        self.done = PersistentQueue("completed", self.config.STATE_DIR + '/completed')
-        self.pending = PersistentQueue("pending", self.config.STATE_DIR + '/pending')
+        max_state = 4 * 1024 * 1024 if tenant_job_limit is not None else None
+        self.queue = PersistentQueue("queue", self.config.STATE_DIR + '/queue', max_state_bytes=max_state)
+        self.done = PersistentQueue("completed", self.config.STATE_DIR + '/completed', max_state_bytes=max_state)
+        self.pending = PersistentQueue("pending", self.config.STATE_DIR + '/pending', max_state_bytes=max_state)
         self.active_downloads = set()
         self.semaphore = asyncio.Semaphore(self.config.MAX_CONCURRENT_DOWNLOADS)
+        self._tenant_global_semaphore = tenant_global_semaphore
+        self._tenant_limit = tenant_job_limit
+        self._tenant_usage_audit = tenant_usage_audit
+        self._tenant_admission = asyncio.Lock()
         # Each active download parks two threads for its whole duration
         # (proc.join + status_queue.get), so they get a pool of their own and
         # cannot hold up anything else that runs in a thread.
@@ -1712,6 +1723,11 @@ class DownloadQueue:
                 await self.__import_saved(v, False)
 
     async def __import_saved(self, info, auto_start):
+        if self._tenant_limit is not None:
+            from tenant_storage import expired
+            if expired(info):
+                self._remove_tenant_job(info)
+                return
         # A saved download can stop being addable across a restart (its folder
         # was removed, or CUSTOM_DIRS was switched off). Dropping it would lose
         # it without a trace, so keep it as a failed entry the user can see
@@ -1897,23 +1913,43 @@ class DownloadQueue:
         if download.canceled:
             log.info(f"Download {download.info.title} was canceled, skipping start.")
             return
+        if self._tenant_global_semaphore is not None:
+            async with self.semaphore, self._tenant_global_semaphore:
+                await self._start_download_locked(download)
+            return
         async with self.semaphore:
-            if download.canceled:
-                log.info(f"Download {download.info.title} was canceled, skipping start.")
-                return
+            await self._start_download_locked(download)
+
+    async def _start_download_locked(self, download):
+        if download.canceled:
+            log.info(f"Download {download.info.title} was canceled, skipping start.")
+            return
+        try:
+            await download.start(self.notifier, self._download_executor)
+        except Exception as exc:
+            log.exception(f"Could not start download {download.info.title}")
+            download.info.msg = f'Could not start the download: {exc}'
+            download._kill_if_alive()
+        await self._post_download_cleanup(download)
+
+    def _remove_tenant_job(self, info, *, temporary_only=False):
+        if self._tenant_limit is None:
+            return
+        job_id = getattr(info, 'job_id', None)
+        if not isinstance(job_id, str) or not re.fullmatch(r'[0-9a-f]{32}', job_id):
+            return
+        roots = [self.config.TEMP_DIR]
+        if not temporary_only:
+            roots.append(os.path.join(self.config.DOWNLOAD_DIR, '.jobs'))
+        for root in roots:
             try:
-                await download.start(self.notifier, self._download_executor)
-            except Exception as exc:
-                # Starting can fail before yt-dlp runs at all: the Manager or
-                # the worker process cannot be created (out of memory, a pid
-                # limit), or the first notify fails. Without this the row
-                # stayed at 'preparing' forever, with no way to retry it.
-                log.exception(f"Could not start download {download.info.title}")
-                download.info.msg = f'Could not start the download: {exc}'
-                # If the worker did come up, nothing is reading its status any
-                # more: stop it rather than let it download unseen.
-                download._kill_if_alive()
-            await self._post_download_cleanup(download)
+                shutil.rmtree(os.path.join(root, job_id))
+            except FileNotFoundError:
+                pass
+            except OSError:
+                # The durable expiration sweep retries orphaned directories.
+                # Do not leak the private object path into shared logs.
+                log.warning('Tenant job artifact cleanup temporarily unavailable')
 
     async def _post_download_cleanup(self, download):
         if download.info.status != 'finished':
@@ -1934,12 +1970,22 @@ class DownloadQueue:
                 download.info.filename = None
                 download.info.size = None
         download.close()
+        self._remove_tenant_job(download.info, temporary_only=not (download.canceled or (
+            download.info.status == 'error' and not getattr(download.info, 'filename', None))))
         if self.queue.exists(download.info.url):
             await self.queue.delete(download.info.url)
             if download.canceled:
                 bg_tasks.create_task(self.notifier.canceled(download.info.url), name="notify_canceled")
             else:
+                previous = self.done.get(download.info.url) if self._tenant_limit is not None and self.done.exists(download.info.url) else None
                 await self.done.put(download)
+                if self._tenant_usage_audit is not None:
+                    try:
+                        await self._tenant_usage_audit.complete(download.info)
+                    except (OSError, ValueError):
+                        log.warning("Tenant zero-cost usage projection temporarily unavailable")
+                if previous and getattr(previous.info, "job_id", None) != getattr(download.info, "job_id", None):
+                    self._remove_tenant_job(previous.info)
                 bg_tasks.create_task(self.notifier.completed(download.info), name="notify_completed")
                 clear_after = self.config.CLEAR_COMPLETED_AFTER
                 if clear_after > 0:
@@ -2025,6 +2071,8 @@ class DownloadQueue:
     def __calc_download_path(self, download_type, folder):
         base_directory = self.config.AUDIO_DOWNLOAD_DIR if download_type == 'audio' else self.config.DOWNLOAD_DIR
         if folder:
+            if self._tenant_limit is not None and any(part.startswith('.') for part in folder.split('/')):
+                return None, {'status': 'error', 'msg': 'Reserved tenant folder name'}
             if not self.config.CUSTOM_DIRS:
                 return None, {'status': 'error', 'msg': 'A folder for the download was specified but CUSTOM_DIRS is not true in the configuration.'}
             dldirectory = os.path.realpath(os.path.join(base_directory, folder))
@@ -2041,10 +2089,39 @@ class DownloadQueue:
             dldirectory = base_directory
         return dldirectory, None
 
+    def _tenant_full(self):
+        return self._tenant_limit is not None and sum(len(list(q.items())) for q in (self.queue, self.pending, self.done)) >= self._tenant_limit
+
     async def __add_download(self, dl, auto_start):
+        if self._tenant_limit is not None:
+            async with self._tenant_admission:
+                if self.queue.exists(dl.url) or self.pending.exists(dl.url):
+                    return None
+                if self._tenant_full():
+                    return {"status": "error", "msg": "Tenant download queue capacity reached"}
+                return await self._add_download_impl(dl, auto_start)
+        return await self._add_download_impl(dl, auto_start)
+
+    async def _add_download_impl(self, dl, auto_start):
         dldirectory, error_message = self.__calc_download_path(dl.download_type, dl.folder)
         if error_message is not None:
             return error_message
+        if self._tenant_limit is not None:
+            stat = os.statvfs(self.config.DOWNLOAD_DIR)
+            if stat.f_bavail == 0:
+                return {"status": "error", "msg": "Account storage is full"}
+            new_job = not getattr(dl, 'job_id', None)
+            if new_job:
+                dl.job_id = secrets.token_hex(16)
+            dl.price_usd = 0
+            if not re.fullmatch(r'[0-9a-f]{32}', dl.job_id):
+                return {'status': 'error', 'msg': 'Invalid stored job identity'}
+            dldirectory = os.path.join(self.config.DOWNLOAD_DIR, '.jobs', dl.job_id)
+            tempdirectory = os.path.join(self.config.TEMP_DIR, dl.job_id)
+            os.makedirs(dldirectory, mode=0o700, exist_ok=not new_job)
+            os.makedirs(tempdirectory, mode=0o700, exist_ok=not new_job)
+        else:
+            tempdirectory = self.__temp_dir_for(dldirectory)
         output = self.config.OUTPUT_TEMPLATE
         output_chapter = self.config.OUTPUT_TEMPLATE_CHAPTER
         entry = getattr(dl, 'entry', None)
@@ -2075,12 +2152,31 @@ class DownloadQueue:
         if playlist_item_limit > 0:
             log.info(f'playlist limit is set. Processing only first {playlist_item_limit} entries')
             ytdl_options['playlistend'] = playlist_item_limit
-        download = Download(dldirectory, self.__temp_dir_for(dldirectory), output, output_chapter, dl.quality, dl.format, ytdl_options, dl, allow_private=self.config.ALLOW_PRIVATE_ADDRESSES, state_dir=self.config.STATE_DIR)
+        download = Download(dldirectory, tempdirectory, output, output_chapter, dl.quality, dl.format, ytdl_options, dl, allow_private=self.config.ALLOW_PRIVATE_ADDRESSES, state_dir=self.config.STATE_DIR)
         is_upcoming = (
             getattr(dl, 'live_status', None) == 'is_upcoming'
             or getattr(dl, 'status', None) == 'scheduled'
         )
-        if auto_start is True:
+        if self._tenant_usage_audit is not None:
+            target = self.queue if auto_start else self.pending
+            try:
+                await self._tenant_usage_audit.prepare(dl)
+                if auto_start:
+                    dl.status = 'scheduled' if is_upcoming else 'queued'
+                await target.put(download)
+                await self._tenant_usage_audit.accept(dl)
+            except (OSError, ValueError):
+                if target.exists(dl.url):
+                    await target.delete(dl.url)
+                await self._tenant_usage_audit.abort(dl)
+                self._remove_tenant_job(dl)
+                return {'status': 'error', 'msg': 'Tenant usage or storage unavailable'}
+            if auto_start:
+                if is_upcoming:
+                    self._register_scheduled(download)
+                else:
+                    bg_tasks.create_task(self.__start_download(download), name="start_download")
+        elif auto_start is True:
             if is_upcoming:
                 await self._schedule_upcoming_download(download)
             else:
@@ -2107,6 +2203,10 @@ class DownloadQueue:
         playlist-file writing without re-extracting anything or touching
         yt-dlp's private write helpers.
         """
+        # Feed-level sidecars have no job ownership/expiry record. Keep
+        # per-download sidecars inside each immutable tenant object instead.
+        if self._tenant_limit is not None:
+            return
         user_opts = self._build_ytdl_options(ytdl_options_presets, ytdl_options_overrides, video_password)
         wants = ('writeinfojson', 'writedescription', 'writethumbnail', 'write_all_thumbnails')
         if not any(user_opts.get(key) for key in wants):
@@ -2289,7 +2389,13 @@ class DownloadQueue:
         info.status = 'error'
         info.msg = msg
         download = Download.record(info)
-        await self.done.put(download)
+        if self._tenant_limit is not None:
+            async with self._tenant_admission:
+                if self.done.exists(url) or self._tenant_full():
+                    return
+                await self.done.put(download)
+        else:
+            await self.done.put(download)
         await self.notifier.completed(info)
 
     async def add(self, url, options: DownloadOptions, *, already=None, _add_gen=None, retry_entry=None):
@@ -2423,7 +2529,9 @@ class DownloadQueue:
                 if self._adds_in_flight:
                     self._canceled_urls.add(id)
                 if self.pending.exists(id):
+                    info = self.pending.get(id).info
                     await self.pending.delete(id)
+                    self._remove_tenant_job(info)
                     await self.notifier.canceled(id)
                     continue
                 if not self.queue.exists(id):
@@ -2437,6 +2545,7 @@ class DownloadQueue:
                 else:
                     dl.canceled = True
                     await self.queue.delete(id)
+                    self._remove_tenant_job(dl.info)
                     await self.notifier.canceled(id)
         return {'status': 'ok'}
 
@@ -2451,7 +2560,9 @@ class DownloadQueue:
                 if not self.done.exists(id):
                     log.warning(f'requested delete for non-existent download {id}')
                     continue
-                if should_delete:
+                if should_delete and self._tenant_limit is not None:
+                    self._remove_tenant_job(self.done.get(id).info)
+                elif should_delete:
                     dl = self.done.get(id)
                     dldirectory, calc_error = self.__calc_download_path(dl.info.download_type, dl.info.folder)
                     if calc_error is not None or not dldirectory:
