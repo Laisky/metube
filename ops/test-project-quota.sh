@@ -26,7 +26,7 @@ fallocate -l 800M "$work/pool.ext4"
 sudo mkfs.ext4 -q -F -m0 -O quota,project -E quotatype=prjquota,nodiscard "$work/pool.ext4"
 sudo mount -o loop,prjquota,nodev,nosuid,noexec,nodiscard "$work/pool.ext4" "$work/mount"
 sudo chmod 755 "$work/mount"
-sudo sh -c 'echo $$ > "$1"; exec python3 "$2" --root "$3" --socket "$4"' _ \
+sudo sh -c 'umask 077; echo $$ > "$1"; exec python3 "$2" --root "$3" --socket "$4"' _ \
  "$work/allocator.pid" "$root/ops/quota_allocator.py" "$work/mount" "$work/run/allocator.sock" \
  > "$work/allocator.log" 2>&1 &
 for i in $(seq 1 40); do

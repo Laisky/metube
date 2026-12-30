@@ -104,6 +104,7 @@ class Allocator:
                     or directory.stat().st_uid != 0
                     or directory.stat().st_mode & 0o022):
                 raise ValueError("unsafe registry path")
+            os.chmod(directory, mode)  # service UMask must not block worker traverse
         # Worker may lock but cannot replace this root-owned sentinel.
         lock = root / ".runtime.lock"
         lock_fd = os.open(lock, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o440)
