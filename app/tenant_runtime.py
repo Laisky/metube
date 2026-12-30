@@ -97,13 +97,13 @@ class TenantRuntime:
         if max_active_contexts < 2:
             raise ValueError('active context budget must be at least two')
 
-    async def ensure_uid(self, uid):
+    async def ensure_identity(self, identity):
         # Registration is independent of active worker/context capacity.
-        await asyncio.to_thread(self.storage.for_uid, uid)
+        await asyncio.to_thread(self.storage.for_identity, identity)
 
     @asynccontextmanager
-    async def lease_uid(self, uid):
-        async with self.lease_owner(self.storage.owner_id(uid)) as tenant:
+    async def lease_identity(self, identity):
+        async with self.lease_owner(self.storage.owner_id(identity)) as tenant:
             yield tenant
 
     @asynccontextmanager

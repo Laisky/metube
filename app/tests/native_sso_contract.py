@@ -10,7 +10,7 @@ from urllib.parse import parse_qs,urlsplit
 from aiohttp import ClientSession,ClientTimeout,web
 from tenant_sso import LaiskySSO
 from tenant_auth import Sessions
-from project_quota_fixture import FakeAllocator
+from tenant_storage import DirectoryStorage
 
 parser=argparse.ArgumentParser()
 parser.add_argument('fixture', type=Path)
@@ -81,11 +81,14 @@ async def main():
         print('actual provider: username code and key code converge on same canonical UID PASS')
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp)
-        with FakeAllocator(root) as allocator:
-            storage=allocator.storage()
-            assert storage.for_uid(p1.uid)==storage.for_uid(p2.uid)==storage.for_uid(pu.uid)
-            assert storage.for_uid(pb.uid)!=storage.for_uid(p1.uid)
-            storage.close()
+        storage=DirectoryStorage(root)
+        assert storage.for_identity(p1.namespace)!=storage.for_identity(p2.namespace)
+        assert storage.for_identity(pb.namespace)!=storage.for_identity(p1.namespace)
+        assert storage.for_identity(selected.namespace)==storage.for_identity(p2.namespace)
+        if not args.scoped_only:
+            assert storage.for_identity(pu.namespace)!=storage.for_identity(p1.namespace)
+        storage.close()
+        print('actual provider: independently scoped individual keys and ordinary login PASS')
     before=provider._credentials[h1].refresh
     provider._credentials[h1].expires=time.time()+1 # exercise real refresh without waiting five minutes
     assert (await sessions.authenticate(s1)).uid==p1.uid

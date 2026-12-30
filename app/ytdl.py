@@ -1931,12 +1931,63 @@ class DownloadQueue:
             log.info(f"Download {download.info.title} was canceled, skipping start.")
             return
         try:
-            await download.start(self.notifier, self._download_executor)
+            if self._tenant_limit is not None:
+                await self._run_tenant_download(download)
+            else:
+                await download.start(self.notifier, self._download_executor)
         except Exception as exc:
             log.exception(f"Could not start download {download.info.title}")
             download.info.msg = f'Could not start the download: {exc}'
             download._kill_if_alive()
         await self._post_download_cleanup(download)
+
+    async def _tenant_available(self):
+        from pathlib import Path
+        from tenant_storage import available_bytes
+        try:
+            return await asyncio.get_running_loop().run_in_executor(self._download_executor, available_bytes, Path(self.config.STATE_DIR).parent)
+        except (OSError, ValueError):
+            return -1  # unreadable or unsafe usage must not admit new bytes
+
+    async def _run_tenant_download(self, download):
+        """One active writer per tenant; check aggregate size and host headroom.
+
+        This is an application quota, not a kernel project quota. A subprocess
+        can briefly overrun between checks, but no over-limit result is committed.
+        """
+        remaining = await self._tenant_available()
+        if remaining <= 0:
+            self._quota_error(download)
+            return
+        download.ytdl_opts['max_filesize'] = remaining
+        task = asyncio.create_task(download.start(self.notifier, self._download_executor))
+        limited = False
+        try:
+            while not task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=0.2)
+                except asyncio.TimeoutError:
+                    if await self._tenant_available() <= 0:
+                        limited = True
+                        download._kill_if_alive()
+                        break
+            await task
+        except BaseException:
+            if not task.done():
+                download._kill_if_alive()
+                await asyncio.gather(task, return_exceptions=True)
+            raise
+        if limited or await self._tenant_available() < 0:
+            self._quota_error(download)
+
+    @staticmethod
+    def _quota_error(download):
+        download.info.status = 'error'
+        download.info.msg = 'Tenant storage limit reached'
+        download.info.filename = None
+        download.info.size = None
+        download.info.chapter_files = []
+        download.info.subtitle_files = []
 
     def _remove_tenant_job(self, info, *, temporary_only=False):
         if self._tenant_limit is None:
@@ -2113,9 +2164,8 @@ class DownloadQueue:
         if error_message is not None:
             return error_message
         if self._tenant_limit is not None:
-            stat = os.statvfs(self.config.DOWNLOAD_DIR)
-            if stat.f_bavail == 0:
-                return {"status": "error", "msg": "Account storage is full"}
+            if await self._tenant_available() <= 0:
+                return {"status": "error", "msg": "Tenant storage is full"}
             new_job = not getattr(dl, 'job_id', None)
             if new_job:
                 dl.job_id = secrets.token_hex(16)
