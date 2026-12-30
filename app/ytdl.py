@@ -1704,6 +1704,7 @@ class DownloadQueue:
         self._adds_in_flight = 0
         self._scheduled_probe_at: dict[str, float] = {}
         self._scheduled_probe_failures: dict[str, int] = {}
+        self._scheduled_probe_active = False
         self._live_monitor_task: Optional[asyncio.Task] = None
         self._live_monitor_wakeup = asyncio.Event()
 
@@ -1816,6 +1817,7 @@ class DownloadQueue:
                 due.append(download)
             for download in due:
                 try:
+                    self._scheduled_probe_active = True
                     await self._probe_scheduled_download(download)
                 except Exception as exc:
                     # Defensive: _probe_scheduled_download handles its own errors,
@@ -1824,6 +1826,8 @@ class DownloadQueue:
                     log.exception("Scheduled live probe crashed for %s: %s", download.info.url, exc)
                     if download.info.url in self._scheduled_probe_at:
                         self._scheduled_probe_at[download.info.url] = time.time() + _LIVE_CHECK_INTERVAL
+                finally:
+                    self._scheduled_probe_active = False
 
     async def _probe_scheduled_download(self, download: Download) -> None:
         url = download.info.url

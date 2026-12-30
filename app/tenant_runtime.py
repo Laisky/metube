@@ -122,7 +122,8 @@ class TenantRuntime:
     def _idle(tenant):
         q, subs = tenant.queue, tenant.subscriptions
         return (not tenant.leases and not any(not task.done() for task in tenant.restoring)
-                and not q._adds_in_flight and not list(q.queue.items())
+                and not q._adds_in_flight and not q._scheduled_probe_active
+                and all(entry.info.status == "scheduled" for _, entry in q.queue.items())
                 and not subs._checks_in_flight and not subs._pending_urls)
 
     async def _close_context(self, tenant, *, shutdown=False):
