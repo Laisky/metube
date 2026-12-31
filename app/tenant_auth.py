@@ -24,6 +24,7 @@ class Principal:
     key_id: str | None
     expires_at: float
     key_name: str | None = field(default=None, repr=False, compare=False)
+    account_name: str | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         if (not isinstance(self.uid, str) or not self.uid or len(self.uid) > 128
@@ -35,18 +36,25 @@ class Principal:
         if not isinstance(self.expires_at, (float, int)) or not 0 < self.expires_at < 1e12:
             raise ValueError("invalid authority expiry")
         # Display hints are optional, bounded, and not part of authorization.
-        name = self.key_name
-        if (self.key_id is None or not isinstance(name, str) or not name.strip()
-                or len(name) > 128 or not name.isprintable()):
-            object.__setattr__(self, "key_name", None)
-        elif name != name.strip():
-            object.__setattr__(self, "key_name", name.strip())
+        for field_name, allowed in (("key_name", self.key_id is not None),
+                                    ("account_name", self.key_id is None)):
+            name = getattr(self, field_name)
+            if (not allowed or not isinstance(name, str) or not name.strip()
+                    or len(name) > 128 or not name.isprintable()
+                    or name.strip() in (self.uid, self.key_id)):
+                name = None
+            else:
+                name = name.strip()
+            object.__setattr__(self, field_name, name)
 
     @property
     def public_identity(self):
         # Never return UID, stable authority ID, namespace, or long-lived key.
         if self.key_id is None:
-            return {"kind": "account"}
+            identity = {"kind": "account"}
+            if self.account_name:
+                identity["name"] = self.account_name
+            return identity
         fingerprint = hashlib.sha256(("metube-display:" + self.namespace).encode()).hexdigest()[:12]
         identity = {"kind": "api_key", "fingerprint": fingerprint}
         if self.key_name:
