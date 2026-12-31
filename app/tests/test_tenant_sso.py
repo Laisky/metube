@@ -19,12 +19,13 @@ def token(**claims):
 async def test_registered_code_username_and_state_binding():
     sso = LaiskySSO(clock=lambda: 100)
     calls = []
+    profile = {'id': UID, 'username': 'Synthetic User'}
 
     async def post(path, body, bearer=None):
         calls.append((path, body, bearer))
         if path == '/sso/token':
             return {'token_type': 'Bearer', 'access_token': token(iss='laisky-sso', uid=UID, sub=UID, exp=1000)}
-        return {'data': {'WhoAmI': {'id': UID}}}
+        return {'data': {'WhoAmI': dict(profile)}}
 
     sso._post = post
     cookie, url = sso.begin()
@@ -34,7 +35,17 @@ async def test_registered_code_username_and_state_binding():
     assert 'access_token' not in url and 'code_verifier' not in url
     state = query['sso_state'][0]
     handle = await sso.redeem(cookie, state, 'synthetic-code')
-    assert (await sso.inspect(handle)).uid == UID
+    principal = await sso.inspect(handle)
+    assert principal.uid == UID
+    assert principal.public_identity == {'kind': 'account', 'name': 'Synthetic User'}
+    assert calls[-1][1] == {'query': 'query { WhoAmI { id username } }'}
+    profile['id'] = 'wrong-uid'
+    assert await sso.inspect(handle) is None
+    profile['id'] = UID
+    profile['username'] = 'bad\nname'
+    assert (await sso.inspect(handle)).public_identity == {'kind': 'account'}
+    profile.pop('username')
+    assert (await sso.inspect(handle)).public_identity == {'kind': 'account'}
     assert calls[0][1]['code_verifier'] and calls[0][1]['redirect_uri'] == sso.callback
     with pytest.raises(web.HTTPUnauthorized):
         await sso.redeem(cookie, state, 'synthetic-code')
