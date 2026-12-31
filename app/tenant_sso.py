@@ -196,11 +196,12 @@ class LaiskySSO:
             if c.key_id is None:
                 if c.expires <= now:
                     return None
-                result = await self._post('/query', {'query': 'query { WhoAmI { id } }'}, c.access)
+                result = await self._post('/query', {'query': 'query { WhoAmI { id username } }'}, c.access)
                 if not result or result.get('errors'):
                     return None
                 actual = (result.get('data') or {}).get('WhoAmI') or {}
-                return Principal(c.uid, None, c.expires) if actual.get('id') == c.uid else None
+                return (Principal(c.uid, None, c.expires, account_name=actual.get('username'))
+                        if actual.get('id') == c.uid else None)
             if c.expires <= now + 10:
                 if c.refresh_expires <= now:
                     return None
