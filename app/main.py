@@ -646,7 +646,7 @@ async def tenant_boundary(request, handler):
         principal = await tenant_sessions.authenticate(request.cookies.get(TENANT_COOKIE))
     except web.HTTPUnauthorized:
         if request.method == 'GET' and path == prefix:
-            raise web.HTTPFound(prefix + 'auth/sign-in')
+            raise web.HTTPFound(prefix + 'auth/login')
         raise
     async with tenant_runtime.lease_identity(principal.namespace) as tenant:
         request[_TENANT_REQUEST] = tenant
@@ -1850,10 +1850,11 @@ self.addEventListener('activate', event => event.waitUntil((async () => {
 
     @routes.get(config.URL_PREFIX + 'auth/sign-in')
     async def tenant_sign_in(request):
-        methods = '<a href="login">Continue with Laisky SSO</a>'
-        if tenant_sso.scoped_keys:
-            methods += '<a href="login?key_login=1">Use an API key</a>'
-        html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · MeTube</title><style>body{font:16px system-ui,sans-serif;background:#f5f7fa;color:#263349;display:grid;place-items:center;min-height:90vh;margin:0}main{max-width:28rem;padding:2rem}a{display:block;padding:.9rem 1rem;border:1px solid #8194b0;border-radius:6px;margin:1rem 0;color:#204b80;text-decoration:none}p{line-height:1.5}</style></head><body><main><h1>MeTube</h1><p>Sign in to access your own downloads. Media is shareable by its SHA-256 address; do not download sensitive content. Histories are isolated, retained up to seven days, and limited to 256 MiB per API key or ordinary sign-in.</p>' + methods + '</main></body></html>'
+        # A deliberate signed-out landing must not immediately reauthenticate
+        # through an existing central SSO browser session. Authentication
+        # method selection belongs exclusively to the central issuer.
+        sign_in = '<a href="login">Sign in</a>'
+        html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · MeTube</title><style>body{font:16px system-ui,sans-serif;background:#f5f7fa;color:#263349;display:grid;place-items:center;min-height:90vh;margin:0}main{max-width:28rem;padding:2rem}a{display:block;padding:.9rem 1rem;border:1px solid #8194b0;border-radius:6px;margin:1rem 0;color:#204b80;text-decoration:none}p{line-height:1.5}</style></head><body><main><h1>MeTube</h1><p>Sign in to access your own downloads. Media is shareable by its SHA-256 address; do not download sensitive content. Histories are isolated, retained up to seven days, and limited to 256 MiB per API key or ordinary sign-in.</p>' + sign_in + '</main></body></html>'
         return web.Response(text=html, content_type='text/html', headers={'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"})
 
     @routes.get(config.URL_PREFIX + 'auth/login')

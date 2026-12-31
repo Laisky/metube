@@ -91,6 +91,7 @@ describe('NavbarComponent', () => {
       ACTIVE_IDENTITY: { kind: 'api_key', name: 'Work key', fingerprint: '12345678abcd' } });
     fixture.detectChanges();
     expect(visible()).toContain('API key · Work key · fingerprint 12345678…abcd');
+    expect((fixture.nativeElement as HTMLElement).querySelector('.identity-fingerprint')?.textContent).toBe(' · fingerprint 12345678…abcd');
     expect(visible()).toContain('Switch to SSO');
     expect(visible()).not.toContain('Sign in again');
     downloads.configurationChanged.next({ AUTHENTICATED_TENANTS: true, SCOPED_KEYS: true,
@@ -115,6 +116,7 @@ describe('NavbarComponent', () => {
     expect(visible()).not.toContain('SSO');
     expect(visible()).not.toContain('Synthetic User');
     expect(visible()).not.toContain('fingerprint');
+    expect((fixture.nativeElement as HTMLElement).querySelector('.identity-fingerprint')).toBeNull();
   });
 
   it('counts the downloads that were loaded before it was created', () => {

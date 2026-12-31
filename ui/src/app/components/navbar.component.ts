@@ -28,6 +28,8 @@ export class NavbarComponent implements OnInit, OnDestroy {
   scopedKeys = false;
   activeIdentityLabel = '';
   apiKeySession = false;
+  activeKeyName = '';
+  activeKeyFingerprint = '';
   signOutFailed = false;
   activeDownloads = 0;
   queuedDownloads = 0;
@@ -75,6 +77,8 @@ export class NavbarComponent implements OnInit, OnDestroy {
     this.scopedKeys = config['SCOPED_KEYS'] === true;
     this.activeIdentityLabel = '';
     this.apiKeySession = false;
+    this.activeKeyName = '';
+    this.activeKeyFingerprint = '';
     const identity = config['ACTIVE_IDENTITY'];
     if (!this.authenticatedTenants || !identity || typeof identity !== 'object') return;
     const data = identity as Record<string, unknown>;
@@ -86,6 +90,8 @@ export class NavbarComponent implements OnInit, OnDestroy {
       this.apiKeySession = true;
       const fingerprint = data['fingerprint'];
       const label = 'fingerprint ' + fingerprint.slice(0, 8) + '…' + fingerprint.slice(8);
+      this.activeKeyName = name;
+      this.activeKeyFingerprint = label;
       this.activeIdentityLabel = ['API key', name, label].filter(Boolean).join(' · ');
     }
   }
@@ -102,6 +108,8 @@ export class NavbarComponent implements OnInit, OnDestroy {
       if (!response.ok) throw new Error('Sign-out failed');
       this.activeIdentityLabel = '';
       this.apiKeySession = false;
+      this.activeKeyName = '';
+      this.activeKeyFingerprint = '';
       this.cdr.markForCheck();
       window.location.assign('auth/sign-in');
     } catch {
