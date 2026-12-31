@@ -2,6 +2,7 @@
 export interface Download {
   id: string;
   job_id?: string;
+  blob_refs?: Record<string, string>;
   title: string;
   url: string;
   download_type: string;

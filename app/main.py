@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from tenant_auth import COOKIE as TENANT_COOKIE, Sessions
 from tenant_sso import FLOW_COOKIE, LaiskySSO
 from tenant_runtime import TenantRuntime, TenantLogFilter
-from tenant_storage import DirectoryStorage, completed_file, expired
+from tenant_storage import DirectoryStorage, completed_file, expired, blob_digest, BLOB_CACHE_SECONDS
 from watchfiles import awatch
 
 import bg_tasks
@@ -640,7 +640,7 @@ async def tenant_boundary(request, handler):
         expected = urlparse(tenant_sso.callback)
         if origin != f'{expected.scheme}://{expected.netloc}':
             raise web.HTTPForbidden(reason='Cross-origin request not allowed')
-    if path in public:
+    if path in public or (request.method in ("GET", "HEAD") and path.startswith(prefix + "download/") and re.fullmatch(r"[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{64}", path[len(prefix + "download/"):])):
         return await handler(request)
     try:
         principal = await tenant_sessions.authenticate(request.cookies.get(TENANT_COOKIE))
@@ -1816,6 +1816,12 @@ if TENANT_ROOT:
     @routes.get(config.URL_PREFIX + 'download/{relative:.*}')
     @routes.get(config.URL_PREFIX + 'audio_download/{relative:.*}')
     async def tenant_file(request):
+        digest = blob_digest(request.match_info["relative"])
+        if request.path.startswith(config.URL_PREFIX + "download/") and re.fullmatch(r"[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{64}", request.match_info["relative"]):
+            path = tenant_runtime.storage.blobs.get(request.match_info["relative"])
+            if path is None:
+                raise web.HTTPNotFound()
+            return web.FileResponse(path, headers={"Content-Type": "application/octet-stream", "Content-Disposition": "attachment"})
         tenant = request_tenant(request)
         path = completed_file(tenant.queue, Path(tenant.config.DOWNLOAD_DIR), request.match_info['relative'])
         if path is None:
@@ -1846,7 +1852,7 @@ self.addEventListener('activate', event => event.waitUntil((async () => {
         methods = '<a href="login">Continue with Laisky SSO</a>'
         if tenant_sso.scoped_keys:
             methods += '<a href="login?key_login=1">Use an API key</a>'
-        html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · MeTube</title><style>body{font:16px system-ui,sans-serif;background:#f5f7fa;color:#263349;display:grid;place-items:center;min-height:90vh;margin:0}main{max-width:28rem;padding:2rem}a{display:block;padding:.9rem 1rem;border:1px solid #8194b0;border-radius:6px;margin:1rem 0;color:#204b80;text-decoration:none}p{line-height:1.5}</style></head><body><main><h1>MeTube</h1><p>Sign in to access your own downloads. Files are retained for up to seven days; storage is limited to 256 MiB per API key or ordinary sign-in. Keys have separate download histories.</p>' + methods + '</main></body></html>'
+        html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · MeTube</title><style>body{font:16px system-ui,sans-serif;background:#f5f7fa;color:#263349;display:grid;place-items:center;min-height:90vh;margin:0}main{max-width:28rem;padding:2rem}a{display:block;padding:.9rem 1rem;border:1px solid #8194b0;border-radius:6px;margin:1rem 0;color:#204b80;text-decoration:none}p{line-height:1.5}</style></head><body><main><h1>MeTube</h1><p>Sign in to access your own downloads. Media is shareable by its SHA-256 address; do not download sensitive content. Histories are isolated, retained up to seven days, and limited to 256 MiB per API key or ordinary sign-in.</p>' + methods + '</main></body></html>'
         return web.Response(text=html, content_type='text/html', headers={'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"})
 
     @routes.get(config.URL_PREFIX + 'auth/login')
@@ -1924,7 +1930,9 @@ async def on_prepare(request, response):
     if TENANT_ROOT:
         static_name = request.path.removeprefix(config.URL_PREFIX)
         immutable_asset = re.fullmatch(r"(?:main|polyfills|chunk|styles)-[A-Z0-9]{8,}\.(?:js|css)", static_name)
-        response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if immutable_asset and response.status in (200, 304) else "private, no-store"
+        public_blob = static_name.startswith("download/") and blob_digest(static_name.removeprefix("download/")) and response.status in (200, 206, 304)
+        response.headers["Cache-Control"] = (f"public, max-age={BLOB_CACHE_SECONDS}, immutable" if public_blob else
+            "public, max-age=31536000, immutable" if immutable_asset and response.status in (200, 304) else "private, no-store")
         response.headers["Referrer-Policy"] = "no-referrer"
         return
     origin = request.headers.get('Origin')

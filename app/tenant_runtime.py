@@ -169,7 +169,7 @@ class TenantRuntime:
         if cookie_path.is_file():
             cfg.set_runtime_override('cookiefile', str(cookie_path))
         audit = UsageAudit(state)
-        queue = DownloadQueue(cfg, self.notifier_factory(owner), tenant_global_semaphore=self.download_gate, tenant_job_limit=64, tenant_usage_audit=audit)
+        queue = DownloadQueue(cfg, self.notifier_factory(owner), tenant_global_semaphore=self.download_gate, tenant_job_limit=64, tenant_usage_audit=audit, tenant_blob_store=self.storage.blobs)
         subscriptions = SubscriptionManager(cfg, queue, self.sub_notifier_factory(owner), metadata_gate=self.metadata_gate, max_subscriptions=8)
         tenant = Tenant(owner, cfg, queue, subscriptions, audit)
         await audit.reconcile(info for q in (queue.queue, queue.pending, queue.done) for _, info in q.saved_items())
@@ -210,6 +210,7 @@ class TenantRuntime:
                 await asyncio.sleep(0)
         if batch:
             await asyncio.gather(*(self._scan_owner(o) for o in batch))
+        await asyncio.to_thread(self.storage.blobs.collect)
 
     async def _periodic_sweep(self):
         while True:
