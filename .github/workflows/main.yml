@@ -10,6 +10,11 @@ on:
     paths-ignore:
       - '**.md'
 
+# A newer run on the same ref supersedes an older build, avoiding stale latest publication.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 # What the workflow's token may do. A job that needs more says so itself.
 permissions:
   contents: read
@@ -79,9 +84,9 @@ jobs:
         run: docker run --rm --user 1000:1000 --network none --cap-drop ALL --security-opt no-new-privileges --entrypoint python3 -e PYTHONPATH=/app/app metube-test:amd64 /app/app/tests/native_tenant_directory.py
 
   publish-fork:
-    # An explicit release dispatch on the reviewed fork master only. PRs and
-    # merges qualify source, but never publish or deploy automatically.
-    if: github.repository == 'Laisky/metube' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    # Trusted master pushes and explicit dispatches publish only after checks.
+    # PRs, forks, and non-master refs never publish. Deployment is separate.
+    if: github.repository == 'Laisky/metube' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'
     needs: image-check
     runs-on: ubuntu-latest
     permissions:
