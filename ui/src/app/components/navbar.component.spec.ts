@@ -91,18 +91,29 @@ describe('NavbarComponent', () => {
       ACTIVE_IDENTITY: { kind: 'api_key', name: 'Work key', fingerprint: '12345678abcd' } });
     fixture.detectChanges();
     expect(visible()).toContain('API key · Work key · fingerprint 12345678…abcd');
+    expect(visible()).toContain('Switch to SSO');
+    expect(visible()).not.toContain('Sign in again');
     downloads.configurationChanged.next({ AUTHENTICATED_TENANTS: true, SCOPED_KEYS: true,
       ACTIVE_IDENTITY: { kind: 'api_key', fingerprint: '87654321dcba' } });
     fixture.detectChanges();
     expect(visible()).not.toContain('Work key');
     expect(visible()).toContain('fingerprint 87654321…dcba');
     downloads.configurationChanged.next({ AUTHENTICATED_TENANTS: true, SCOPED_KEYS: true,
+      ACTIVE_IDENTITY: { kind: 'account', name: 'Synthetic User' } });
+    fixture.detectChanges();
+    expect(visible()).toContain('SSO · Synthetic User');
+    expect(visible()).not.toContain('Switch to SSO');
+    expect(visible()).not.toContain('Sign in again');
+    expect(visible()).not.toContain('fingerprint');
+    downloads.configurationChanged.next({ AUTHENTICATED_TENANTS: true, SCOPED_KEYS: true,
       ACTIVE_IDENTITY: { kind: 'account' } });
     fixture.detectChanges();
-    expect(visible()).toContain('Account session');
+    expect(visible()).toContain('SSO');
+    expect(visible()).not.toContain('Synthetic User');
     downloads.configurationChanged.next({ AUTHENTICATED_TENANTS: true });
     fixture.detectChanges();
-    expect(visible()).not.toContain('Account session');
+    expect(visible()).not.toContain('SSO');
+    expect(visible()).not.toContain('Synthetic User');
     expect(visible()).not.toContain('fingerprint');
   });
 
