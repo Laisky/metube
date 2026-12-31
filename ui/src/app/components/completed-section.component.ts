@@ -298,6 +298,8 @@ export class CompletedSectionComponent {
   }
 
   buildDownloadLink(download: Download) {
+    const digest = download.blob_refs?.[download.filename];
+    if (digest) return this.blobLink(digest);
     let baseDir = this.downloads.configuration["PUBLIC_HOST_URL"];
     // Must match the server's directory rule exactly: ytdl.py writes to
     // AUDIO_DOWNLOAD_DIR on download_type alone. Treating any .mp3 as audio
@@ -403,6 +405,8 @@ export class CompletedSectionComponent {
   }
 
   buildChapterDownloadLink(download: Download, chapterFilename: string) {
+    const digest = download.blob_refs?.[chapterFilename];
+    if (digest) return this.blobLink(digest);
     let baseDir = this.downloads.configuration["PUBLIC_HOST_URL"];
     // Same server-side rule as buildDownloadLink above.
     if (download.download_type === 'audio') {
@@ -416,6 +420,10 @@ export class CompletedSectionComponent {
     }
 
     return baseDir + encodeURIComponent(chapterFilename);
+  }
+
+  private blobLink(digest: string): string {
+    return this.downloads.configuration["PUBLIC_HOST_URL"] + digest.slice(0, 2) + "/" + digest.slice(2, 4) + "/" + digest;
   }
 
   private encodeFolderPath(folder: string): string {

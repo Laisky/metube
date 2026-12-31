@@ -78,12 +78,28 @@ async def test_tenant_http_isolation_individual_key_switch_and_expiry(tmp_path, 
                 job.mkdir(parents=True)
                 (job / 'same.txt').write_text(data)
                 (job / 'active.txt').write_text('partial')
+                d.blob_refs = main.tenant_runtime.storage.blobs.publish(Path(tenant.config.DOWNLOAD_DIR), d)
                 await tenant.queue.done.put(Download.record(d))
             old = info('old', 'old.txt', RETENTION_SECONDS+1)
             old_dir = Path(ta.config.DOWNLOAD_DIR) / '.jobs' / old.job_id
             old_dir.mkdir(parents=True)
             (old_dir / 'old.txt').write_text('expired')
             await ta.queue.done.put(Download.record(old))
+        import hashlib
+        digest = hashlib.sha256(b"synthetic-A").hexdigest()
+        public = "/download/" + digest[:2] + "/" + digest[2:4] + "/" + digest
+        for h in ({}, headers(a1), headers(a2), headers(b)):
+            response = await client.get(public, headers=h)
+            assert response.status == 200 and await response.read() == b"synthetic-A"
+            assert response.headers["Cache-Control"] == "public, max-age=3600, immutable"
+            assert response.headers["Content-Disposition"] == "attachment"
+        ranged = await client.get(public, headers={"Range": "bytes=0-2"})
+        assert ranged.status == 206 and await ranged.read() == b"syn"
+        assert ranged.headers["Cache-Control"] == "public, max-age=3600, immutable"
+        assert (await client.head(public)).status == 200
+        unknown = await client.get("/download/00/00/" + "0"*64)
+        assert unknown.status == 404 and unknown.headers["Cache-Control"] == "private, no-store"
+        assert (await client.get("/download/ff/" + public.split("/", 3)[3])).status == 404
         assert (await client.get('/history')).status == 401
         assert (await client.get('/download/' + 'a'*32 + '/same.txt')).status == 401
         for token, text, job_id in [(a1, 'synthetic-A','a'*32), (b, 'synthetic-B','b'*32)]:
@@ -145,6 +161,7 @@ async def test_tenant_http_isolation_individual_key_switch_and_expiry(tmp_path, 
         assert (await client.get('/download/' + 'a'*32 + '/same.txt', headers=headers(a1))).status == 200
         assert (await client.post('/delete', json={'ids': ['https://example.invalid/a'], 'where':'done','delete_files':True}, headers=headers(a1, True))).status == 200
         assert (await client.get('/download/' + 'a'*32 + '/same.txt', headers=headers(a1))).status == 404
+        assert (await client.get(public)).status == 404
         assert await (await client.get('/download/' + 'b'*32 + '/same.txt', headers=headers(b))).text() == 'synthetic-B'
         await ta.sweep()
         assert not old_dir.exists()

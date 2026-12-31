@@ -624,6 +624,7 @@ class DownloadQueueNotifier:
 # leaves out. Adding a field to DownloadInfo means adding its default here.
 _DOWNLOAD_INFO_DEFAULTS: dict[str, Any] = {
     "job_id": None,
+    "blob_refs": {},
     "price_usd": None,
     "codec": "auto",
     "folder": "",
@@ -841,6 +842,7 @@ _PERSISTED_DOWNLOAD_FIELDS = (
     "status",
     "timestamp",
     "job_id",
+    "blob_refs",
     "price_usd",
     "error",
     "msg",
@@ -1673,7 +1675,7 @@ class PersistentQueue:
                 log.exception("PersistentQueue:%s could not save its state", self.identifier)
 
 class DownloadQueue:
-    def __init__(self, config, notifier, *, tenant_global_semaphore=None, tenant_job_limit=None, tenant_usage_audit=None):
+    def __init__(self, config, notifier, *, tenant_global_semaphore=None, tenant_job_limit=None, tenant_usage_audit=None, tenant_blob_store=None):
         self.config = config
         self.notifier = notifier
         max_state = 4 * 1024 * 1024 if tenant_job_limit is not None else None
@@ -1685,6 +1687,7 @@ class DownloadQueue:
         self._tenant_global_semaphore = tenant_global_semaphore
         self._tenant_limit = tenant_job_limit
         self._tenant_usage_audit = tenant_usage_audit
+        self._tenant_blob_store = tenant_blob_store
         self._tenant_admission = asyncio.Lock()
         # Each active download parks two threads for its whole duration
         # (proc.join + status_queue.get), so they get a pool of their own and
@@ -1988,6 +1991,7 @@ class DownloadQueue:
         download.info.size = None
         download.info.chapter_files = []
         download.info.subtitle_files = []
+        download.info.blob_refs = {}
 
     def _remove_tenant_job(self, info, *, temporary_only=False):
         if self._tenant_limit is None:
@@ -2007,6 +2011,8 @@ class DownloadQueue:
                 # The durable expiration sweep retries orphaned directories.
                 # Do not leak the private object path into shared logs.
                 log.warning('Tenant job artifact cleanup temporarily unavailable')
+        if not temporary_only and getattr(self, "_tenant_blob_store", None):
+            self._tenant_blob_store.collect((getattr(info, "blob_refs", None) or {}).values())
 
     async def _post_download_cleanup(self, download):
         if download.info.status != 'finished':
@@ -2027,6 +2033,14 @@ class DownloadQueue:
                 download.info.filename = None
                 download.info.size = None
         download.close()
+        if (getattr(self, "_tenant_blob_store", None) and not download.canceled
+                and getattr(download.info, "filename", None)):
+            try:
+                download.info.blob_refs = await asyncio.get_running_loop().run_in_executor(
+                    self._download_executor, self._tenant_blob_store.publish, self.config.DOWNLOAD_DIR, download.info)
+            except (OSError, ValueError):
+                self._quota_error(download)
+                download.info.msg = "Could not store immutable media"
         self._remove_tenant_job(download.info, temporary_only=not (download.canceled or (
             download.info.status == 'error' and not getattr(download.info, 'filename', None))))
         if self.queue.exists(download.info.url):

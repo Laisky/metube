@@ -1306,6 +1306,14 @@ describe('App', () => {
       expect(link).toBe('download/clip.mp4');
     });
 
+    it('uses the same hash-only path for media and chapter links', () => {
+      const app = appWithDirs();
+      const digest = 'abcd' + '0'.repeat(60);
+      const dl = makeDownload({ download_type: 'audio', filename: 'secret-title.mp3', job_id: 'private-job', blob_refs: {'secret-title.mp3': digest, 'chapter.mp3': digest} });
+      expect(app.buildDownloadLink(dl)).toBe('download/ab/cd/' + digest);
+      expect(app.buildChapterDownloadLink(dl, 'chapter.mp3')).toBe('download/ab/cd/' + digest);
+    });
+
     it('applies the same rule to chapter links', () => {
       const app = appWithDirs();
       const dl = makeDownload({ download_type: 'video' });
