@@ -50,6 +50,9 @@
     -->
     <div class="navbar-nav ms-auto">
       @if (authenticatedTenants) {
+        @if (activeIdentityLabel) {
+          <span class="navbar-text small text-truncate active-identity me-2" [title]="activeIdentityLabel">{{activeIdentityLabel}}</span>
+        }
         <a class="nav-link" href="auth/login">Sign in again</a>
         @if (scopedKeys) {
           <a class="nav-link" href="auth/login?key_login=1">Switch API key</a>

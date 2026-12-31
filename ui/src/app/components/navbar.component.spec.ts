@@ -84,6 +84,28 @@ describe('NavbarComponent', () => {
     expect((fixture.nativeElement as HTMLElement).querySelector('a[href="auth/login?key_login=1"]')).not.toBeNull();
   });
 
+  it('shows only the active key identity and clears it when the session switches or disconnects', () => {
+    const fixture = create();
+    const visible = () => (fixture.nativeElement as HTMLElement).textContent ?? '';
+    downloads.configurationChanged.next({ AUTHENTICATED_TENANTS: true, SCOPED_KEYS: true,
+      ACTIVE_IDENTITY: { kind: 'api_key', name: 'Work key', fingerprint: '12345678abcd' } });
+    fixture.detectChanges();
+    expect(visible()).toContain('API key · Work key · fingerprint 12345678…abcd');
+    downloads.configurationChanged.next({ AUTHENTICATED_TENANTS: true, SCOPED_KEYS: true,
+      ACTIVE_IDENTITY: { kind: 'api_key', fingerprint: '87654321dcba' } });
+    fixture.detectChanges();
+    expect(visible()).not.toContain('Work key');
+    expect(visible()).toContain('fingerprint 87654321…dcba');
+    downloads.configurationChanged.next({ AUTHENTICATED_TENANTS: true, SCOPED_KEYS: true,
+      ACTIVE_IDENTITY: { kind: 'account' } });
+    fixture.detectChanges();
+    expect(visible()).toContain('Account session');
+    downloads.configurationChanged.next({ AUTHENTICATED_TENANTS: true });
+    fixture.detectChanges();
+    expect(visible()).not.toContain('Account session');
+    expect(visible()).not.toContain('fingerprint');
+  });
+
   it('counts the downloads that were loaded before it was created', () => {
     downloads.queue.set('a', entry('downloading', 2048));
     downloads.queue.set('b', entry('postprocessing'));

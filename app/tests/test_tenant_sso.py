@@ -60,7 +60,7 @@ async def test_scoped_key_refresh_keeps_identity_and_revoke_denies():
         if path == '/sso/api-key/refresh':
             refresh_calls.append(bearer)
             return response(690)
-        return {'active': active[0], 'uid': UID, 'token_id': 'synthetic-key-id', 'scope': 'metube:access'}
+        return {'active': active[0], 'uid': UID, 'token_id': 'synthetic-key-id', 'scope': 'metube:access', 'key_name': 'Synthetic label'}
 
     sso._post = post
     cookie, url = sso.begin()
@@ -68,7 +68,10 @@ async def test_scoped_key_refresh_keeps_identity_and_revoke_denies():
     handle = await sso.redeem(cookie, parse_qs(urlsplit(target).query)['sso_state'][0], 'synthetic-code')
     assert (await sso.inspect(handle)).uid == UID
     now[0] = 395
-    assert (await sso.inspect(handle)).key_id == 'synthetic-key-id'
+    principal = await sso.inspect(handle)
+    assert principal.key_id == 'synthetic-key-id'
+    assert principal.public_identity['name'] == 'Synthetic label'
+    assert 'synthetic-key-id' not in str(principal.public_identity)
     assert refresh_calls == ['r-400']
     active[0] = False
     assert await sso.inspect(handle) is None

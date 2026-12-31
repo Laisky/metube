@@ -102,6 +102,9 @@ export class DownloadsService {
       this.queue.clear();
       this.done.clear();
       this.customDirs = {};
+      this.configuration = {...this.configuration};
+      delete this.configuration['ACTIVE_IDENTITY'];
+      this.configurationChanged.next(this.configuration);
       this.queueChanges.next();
       this.doneChanges.next();
       // The old grant may have been logged out or switched in a different tab.
@@ -184,7 +187,6 @@ export class DownloadsService {
     .pipe(takeUntilDestroyed())
     .subscribe((strdata: string) => {
       const data = JSON.parse(strdata);
-      console.debug("got configuration:", data);
       this.configuration = data;
       this.configurationChanged.next(data);
     });

@@ -20,8 +20,8 @@ from ytdl import Download, DownloadInfo
 class FakeIssuer:
     def __init__(self):
         self.principals = {
-            'a1': Principal('account-a', 'key-a1', time.time() + 3600),
-            'a2': Principal('account-a', 'key-a2', time.time() + 3600),
+            'a1': Principal('account-a', 'key-a1', time.time() + 3600, key_name='Work key'),
+            'a2': Principal('account-a', 'key-a2', time.time() + 3600, key_name='Personal key'),
             'b1': Principal('account-b', 'key-b1', time.time() + 3600),
         }
         self.callback = 'https://yt.laisky.com/auth/sso/callback'
@@ -120,6 +120,16 @@ async def test_tenant_http_isolation_individual_key_switch_and_expiry(tmp_path, 
         sa, sb = socketio.AsyncClient(reconnection=False), socketio.AsyncClient(reconnection=False)
         a_all, b_all = asyncio.Event(), asyncio.Event()
         received = {'a': [], 'b': []}
+        identities = {}
+        a_config, b_config = asyncio.Event(), asyncio.Event()
+        @sa.on('configuration')
+        async def socket_a_config(data):
+            identities['a'] = json.loads(data)['ACTIVE_IDENTITY']
+            a_config.set()
+        @sb.on('configuration')
+        async def socket_b_config(data):
+            identities['b'] = json.loads(data)['ACTIVE_IDENTITY']
+            b_config.set()
         a_disconnected = asyncio.Event()
         @sa.on('all')
         async def socket_a_all(data):
@@ -135,12 +145,32 @@ async def test_tenant_http_isolation_individual_key_switch_and_expiry(tmp_path, 
         try:
             for socket, token in [(sa, a1), (sb, b)]:
                 await socket.connect(str(client.make_url('/')), headers={**headers(token), 'Origin': 'https://yt.laisky.com'}, transports=['websocket'])
-            await asyncio.wait_for(asyncio.gather(a_all.wait(), b_all.wait()), timeout=10)
+            await asyncio.wait_for(asyncio.gather(a_all.wait(), b_all.wait(), a_config.wait(), b_config.wait()), timeout=10)
+            assert identities['a'] == fake.principals['a1'].public_identity
+            assert identities['b'] == fake.principals['b1'].public_identity
+            assert 'name' not in identities['b'] and identities['a']['name'] == 'Work key'
+            assert identities['a']['fingerprint'] != identities['b']['fingerprint']
             assert [row[1]['title'] for row in received['a'][0][1]] == ['a']
             assert [row[1]['title'] for row in received['b'][0][1]] == ['b']
             fake.principals.pop('a1')
             await asyncio.wait_for(a_disconnected.wait(), timeout=10)
             assert sb.connected
+            # Signing in to a second key of the same account must advertise
+            # that key, not the old key's label or fingerprint.
+            sc = socketio.AsyncClient(reconnection=False)
+            switched = asyncio.Event()
+            @sc.on('configuration')
+            async def switched_config(data):
+                identities['switched'] = json.loads(data)['ACTIVE_IDENTITY']
+                switched.set()
+            try:
+                await sc.connect(str(client.make_url('/')), headers={**headers(a2), 'Origin': 'https://yt.laisky.com'}, transports=['websocket'])
+                await asyncio.wait_for(switched.wait(), timeout=10)
+                assert identities['switched'] == fake.principals['a2'].public_identity
+                assert identities['switched']['name'] == 'Personal key'
+                assert identities['switched']['fingerprint'] != identities['a']['fingerprint']
+            finally:
+                await sc.disconnect()
         finally:
             await asyncio.gather(sa.disconnect(), sb.disconnect())
         fake.principals['a1'] = Principal('account-a', 'key-a1', time.time()+3600)

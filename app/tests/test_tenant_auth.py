@@ -28,6 +28,13 @@ async def test_distinct_keys_of_same_account_have_distinct_namespaces():
     a2, p2 = await sessions.accept_handle('handle-a2')
     b, p3 = await sessions.accept_handle('handle-b')
     assert p1.uid == p2.uid != p3.uid
+    assert len({p1.public_identity["fingerprint"], p2.public_identity["fingerprint"], p3.public_identity["fingerprint"]}) == 3
+    assert Principal(p1.uid, None, 10000, key_name="irrelevant").public_identity == {"kind": "account"}
+    named = Principal(p1.uid, p1.key_id, 10000, key_name="Work key")
+    assert named.public_identity == {**p1.public_identity, "name": "Work key"}
+    assert "Work key" not in repr(named)
+    assert Principal(p1.uid, p1.key_id, 10000, key_name="bad\nname").public_identity == p1.public_identity
+    assert p1.key_id not in str(named.public_identity) and p1.uid not in str(named.public_identity)
     assert len({p1.namespace, p2.namespace, p3.namespace}) == 3
     assert Principal(p1.uid, None, 10000).namespace != p1.namespace
     assert a1 != a2 != b
