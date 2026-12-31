@@ -15,6 +15,7 @@ from tenant_storage import DirectoryStorage
 parser=argparse.ArgumentParser()
 parser.add_argument('fixture', type=Path)
 parser.add_argument('--scoped-only', action='store_true')
+parser.add_argument('--login-only', action='store_true', help='Qualify native login/code replay and namespace only; full run also needs mutable authority fixture')
 args=parser.parse_args()
 info=json.loads(args.fixture.read_text())
 issuer=urlsplit(info['url'])
@@ -46,7 +47,10 @@ async def main():
     print('actual provider: independent scoped signing pin matches issuer metadata PASS')
     sessions=Sessions(provider)
     async def sign_in(kind,credential,selected_key=None):
-        cookie,redirect=provider.begin(key_login=kind=='key')
+        # Direct API-key and ordinary sign-in share the standard central entry.
+        # Only explicit named-key selection requests key-selection mode.
+        cookie,redirect=provider.begin(key_login=selected_key is not None)
+        assert ('key_login' in parse_qs(urlsplit(redirect).query)) == (selected_key is not None)
         params=parse_qs(urlsplit(parse_qs(urlsplit(redirect).query)['redirect_to'][0]).query)
         state=params['sso_state'][0]
         binding={'client_id':'metube','redirect_uri':provider.callback,'state':state,
@@ -89,6 +93,8 @@ async def main():
             assert storage.for_identity(pu.namespace)!=storage.for_identity(p1.namespace)
         storage.close()
         print('actual provider: independently scoped individual keys and ordinary login PASS')
+    if args.login_only:
+        return
     before=provider._credentials[h1].refresh
     provider._credentials[h1].expires=time.time()+1 # exercise real refresh without waiting five minutes
     assert (await sessions.authenticate(s1)).uid==p1.uid

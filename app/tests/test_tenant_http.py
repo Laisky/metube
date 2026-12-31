@@ -26,9 +26,16 @@ class FakeIssuer:
         }
         self.callback = 'https://yt.laisky.com/auth/sso/callback'
         self.scoped_keys = True
+        from tenant_sso import LaiskySSO
+        self.flow = LaiskySSO(scoped_keys=True)
+        self.begin = self.flow.begin
+        self.redeem = self.flow.redeem
 
     async def inspect(self, handle):
         return self.principals.get(handle)
+
+    async def revoke(self, handle):
+        self.principals.pop(handle, None)
 
 
 def info(name, filename, age=0):
@@ -70,6 +77,27 @@ async def test_tenant_http_isolation_individual_key_switch_and_expiry(tmp_path, 
         return h
 
     async with TestClient(TestServer(main.app)) as client:
+        from urllib.parse import parse_qs, urlsplit
+        anonymous = await client.get('/', allow_redirects=False)
+        assert anonymous.status == 302 and anonymous.headers['Location'] == '/auth/login'
+        login = await client.get('/auth/login', allow_redirects=False)
+        assert login.status == 302
+        location = urlsplit(login.headers['Location'])
+        assert location.scheme == 'https' and location.netloc == 'sso.laisky.com'
+        query = parse_qs(location.query)
+        assert 'key_login' not in query
+        callback = parse_qs(urlsplit(query['redirect_to'][0]).query)
+        assert callback['sso_challenge_method'] == ['S256'] and callback['sso_state']
+        switch = await client.get('/auth/login?key_login=1', allow_redirects=False)
+        assert parse_qs(urlsplit(switch.headers['Location']).query)['key_login'] == ['1']
+        signed_out = await client.get('/auth/sign-in', allow_redirects=False)
+        assert signed_out.status == 200
+        html = await signed_out.text()
+        assert html.count('<a href="login">Sign in</a>') == 1
+        assert 'key_login' not in html and 'Use an API key' not in html
+        assert not signed_out.cookies
+        invalid = await client.get('/auth/sso/callback?sso_state=wrong&sso_code=synthetic-code', allow_redirects=False)
+        assert invalid.status == 401
         async with main.tenant_runtime.lease_identity('key:account-a:key-a1') as ta, main.tenant_runtime.lease_identity('key:account-b:key-b1') as tb:
             assert ta is not tb
             for tenant, name, data in [(ta, 'a', 'synthetic-A'), (tb, 'b', 'synthetic-B')]:
@@ -199,6 +227,10 @@ async def test_tenant_http_isolation_individual_key_switch_and_expiry(tmp_path, 
         fake.principals.pop('a1')
         assert (await client.get('/history', headers=headers(a1))).status == 401
         assert (await client.get('/history', headers=headers(a2))).status == 200
+        logout = await client.post('/auth/logout', headers=headers(a2, True), allow_redirects=False)
+        assert logout.status == 302 and logout.headers['Location'] == '/auth/sign-in'
+        assert (await client.get('/auth/sign-in', allow_redirects=False)).status == 200
+        assert (await client.get('/history', headers=headers(a2))).status == 401
         # A registration is not a permanent queue or worker allocation.
         from contextlib import AsyncExitStack
         from aiohttp import web

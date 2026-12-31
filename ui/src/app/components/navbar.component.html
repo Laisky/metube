@@ -48,10 +48,20 @@
       </ul>
     </div>
     -->
-    <div class="navbar-nav ms-auto">
+    <div class="navbar-nav ms-auto account-controls">
       @if (authenticatedTenants) {
         @if (activeIdentityLabel) {
-          <span class="navbar-text small text-truncate active-identity me-2" [title]="activeIdentityLabel">{{activeIdentityLabel}}</span>
+          <span class="navbar-text active-identity" [title]="activeIdentityLabel">
+            @if (apiKeySession) {
+              <span class="identity-method">API key</span>
+              @if (activeKeyName) {
+                <span class="identity-name text-truncate" [textContent]="' · ' + activeKeyName"></span>
+              }
+              <span class="identity-fingerprint" [textContent]="' · ' + activeKeyFingerprint"></span>
+            } @else {
+              <span class="text-truncate">{{activeIdentityLabel}}</span>
+            }
+          </span>
         }
         @if (apiKeySession) {
           <a class="nav-link" href="auth/login">Switch to SSO</a>
@@ -63,7 +73,7 @@
         @if (signOutFailed) { <span class="text-danger" role="alert">Sign-out failed. Try again.</span> }
       }
       <div class="nav-item dropdown" ngbDropdown placement="bottom-end">
-        <button class="btn btn-link nav-link py-2 px-0 px-sm-2 dropdown-toggle d-flex align-items-center"
+        <button class="btn btn-link nav-link dropdown-toggle"
           id="theme-select"
           type="button"
           aria-expanded="false"
