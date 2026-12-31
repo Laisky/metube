@@ -75,11 +75,12 @@ describe('DownloadsService', () => {
     service.done.set(row.url,row);
     socket.emit('disconnect','transport close');
     expect(service.done.size).toBe(1);
-    socket.emit('configuration',JSON.stringify({AUTHENTICATED_TENANTS:true}));
+    socket.emit('configuration', JSON.stringify({ AUTHENTICATED_TENANTS: true, ACTIVE_IDENTITY: { kind: 'api_key', fingerprint: '12345678abcd' } }));
     socket.emit('disconnect','transport close');
     expect(service.done.size).toBe(0);
     expect(service.queue.size).toBe(0);
     expect(service.loading).toBe(true);
+    expect(service.configuration['ACTIVE_IDENTITY']).toBeUndefined();
   });
 
   it('add() posts snake_case fields matching backend', () => {

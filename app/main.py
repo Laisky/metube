@@ -1680,14 +1680,14 @@ async def connect(sid, environ):
             principal = await tenant_sessions.authenticate(token)
             async with tenant_runtime.lease_identity(principal.namespace) as tenant:
                 _socket_sessions[sid] = (tenant.owner, token, time.monotonic())
-                await _emit_initial_socket_state(sid, tenant)
+                await _emit_initial_socket_state(sid, tenant, principal)
             return
         except (web.HTTPUnauthorized, web.HTTPServiceUnavailable):
             _socket_sessions.pop(sid, None)
             return False
     await _emit_initial_socket_state(sid, None)
 
-async def _emit_initial_socket_state(sid, tenant):
+async def _emit_initial_socket_state(sid, tenant, principal=None):
     cfg = tenant.config if tenant else config
     queue = tenant.queue if tenant else dqueue
     subscriptions = tenant.subscriptions if tenant else submgr
@@ -1710,6 +1710,7 @@ async def _emit_initial_socket_state(sid, tenant):
     if TENANT_ROOT:
         frontend_config["AUTHENTICATED_TENANTS"] = True
         frontend_config["SCOPED_KEYS"] = tenant_sso.scoped_keys
+        frontend_config["ACTIVE_IDENTITY"] = principal.public_identity
     await sio.emit('configuration', serializer.encode(frontend_config), to=sid)
     # The slow directory / ytdl-options emits must NOT be awaited here: the
     # connect ACK is sent only when this handler returns, so awaiting them

@@ -26,6 +26,7 @@ export class NavbarComponent implements OnInit, OnDestroy {
 
   authenticatedTenants = false;
   scopedKeys = false;
+  activeIdentityLabel = '';
   signOutFailed = false;
   activeDownloads = 0;
   queuedDownloads = 0;
@@ -55,11 +56,9 @@ export class NavbarComponent implements OnInit, OnDestroy {
     this.activeTheme = this.getPreferredTheme();
     // Entries that were loaded before this component was created.
     this.updateMetrics();
-    this.authenticatedTenants = this.downloads.configuration['AUTHENTICATED_TENANTS'] === true;
-    this.scopedKeys = this.downloads.configuration['SCOPED_KEYS'] === true;
+    this.updateIdentity(this.downloads.configuration);
     this.downloads.configurationChanged.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(config => {
-      this.authenticatedTenants = config['AUTHENTICATED_TENANTS'] === true;
-      this.scopedKeys = config['SCOPED_KEYS'] === true;
+      this.updateIdentity(config);
       this.cdr.markForCheck();
     });
     merge(this.downloads.queueChanged, this.downloads.doneChanged, this.downloads.updated)
@@ -68,6 +67,24 @@ export class NavbarComponent implements OnInit, OnDestroy {
         this.updateMetrics();
         this.cdr.markForCheck();
       });
+  }
+
+  private updateIdentity(config: Record<string, unknown>) {
+    this.authenticatedTenants = config['AUTHENTICATED_TENANTS'] === true;
+    this.scopedKeys = config['SCOPED_KEYS'] === true;
+    this.activeIdentityLabel = '';
+    const identity = config['ACTIVE_IDENTITY'];
+    if (!this.authenticatedTenants || !identity || typeof identity !== 'object') return;
+    const data = identity as Record<string, unknown>;
+    if (data['kind'] === 'account') {
+      this.activeIdentityLabel = 'Account session';
+    } else if (data['kind'] === 'api_key' && typeof data['fingerprint'] === 'string'
+               && /^[a-f0-9]{12}$/.test(data['fingerprint'])) {
+      const name = typeof data['name'] === 'string' && data['name'].length <= 128 ? data['name'] : '';
+      const fingerprint = data['fingerprint'];
+      const label = 'fingerprint ' + fingerprint.slice(0, 8) + '…' + fingerprint.slice(8);
+      this.activeIdentityLabel = ['API key', name, label].filter(Boolean).join(' · ');
+    }
   }
 
   async signOut() {
@@ -80,6 +97,8 @@ export class NavbarComponent implements OnInit, OnDestroy {
         method: 'POST', credentials: 'same-origin', referrerPolicy: 'strict-origin',
       });
       if (!response.ok) throw new Error('Sign-out failed');
+      this.activeIdentityLabel = '';
+      this.cdr.markForCheck();
       window.location.assign('auth/sign-in');
     } catch {
       this.signOutFailed = true;

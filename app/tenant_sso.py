@@ -216,7 +216,9 @@ class LaiskySSO:
             if (not result or result.get('active') is not True or result.get('uid') != c.uid
                     or result.get('token_id') != c.key_id or result.get('scope') != 'metube:access'):
                 return None
-            return Principal(c.uid, c.key_id, c.refresh_expires)
+            # Optional display metadata is accepted only after the scoped
+            # authority verified the exact UID/key ID/scope above.
+            return Principal(c.uid, c.key_id, c.refresh_expires, key_name=result.get("key_name"))
 
     def forget(self, handle):
         self._credentials.pop(handle, None)
