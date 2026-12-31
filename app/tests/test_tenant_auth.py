@@ -30,6 +30,11 @@ async def test_distinct_keys_of_same_account_have_distinct_namespaces():
     assert p1.uid == p2.uid != p3.uid
     assert len({p1.public_identity["fingerprint"], p2.public_identity["fingerprint"], p3.public_identity["fingerprint"]}) == 3
     assert Principal(p1.uid, None, 10000, key_name="irrelevant").public_identity == {"kind": "account"}
+    assert Principal(p1.uid, None, 10000, account_name="Synthetic User").public_identity == {
+        "kind": "account", "name": "Synthetic User"
+    }
+    assert Principal(p1.uid, None, 10000, account_name=p1.uid).public_identity == {"kind": "account"}
+    assert Principal(p1.uid, p1.key_id, 10000, account_name="irrelevant").public_identity == p1.public_identity
     named = Principal(p1.uid, p1.key_id, 10000, key_name="Work key")
     assert named.public_identity == {**p1.public_identity, "name": "Work key"}
     assert "Work key" not in repr(named)
